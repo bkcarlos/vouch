@@ -1,0 +1,1223 @@
+package repository
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"vouch/internal/model"
+)
+
+var (
+	ErrNotFound = errors.New("not found")
+	ErrConflict = errors.New("conflict")
+)
+
+type Repository struct {
+	pool *pgxpool.Pool
+}
+
+func New(pool *pgxpool.Pool) *Repository {
+	return &Repository{pool: pool}
+}
+
+func (r *Repository) Ping(ctx context.Context) error {
+	return r.pool.Ping(ctx)
+}
+
+func mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505":
+			return ErrConflict
+		case "23503":
+			return ErrNotFound
+		}
+	}
+	return err
+}
+
+// ---------- Users ----------
+
+const userRolesSubquery = `
+	COALESCE(
+		(SELECT json_agg(
+			json_build_object('id', r.id, 'code', r.code, 'name', r.name, 'is_system', r.is_system)
+			ORDER BY r.is_system DESC, r.created_at ASC, r.name ASC
+		)
+		FROM user_roles ur
+		JOIN roles r ON r.id = ur.role_id
+		WHERE ur.user_id = u.id),
+		'[]'::json
+	)`
+
+func decodeUserRoles(raw []byte) ([]model.RoleSummary, error) {
+	if len(raw) == 0 {
+		return []model.RoleSummary{}, nil
+	}
+	var roles []model.RoleSummary
+	if err := json.Unmarshal(raw, &roles); err != nil {
+		return nil, err
+	}
+	if roles == nil {
+		roles = []model.RoleSummary{}
+	}
+	return roles, nil
+}
+
+func (r *Repository) CountUsers(ctx context.Context) (int64, error) {
+	var n int64
+	err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM users`).Scan(&n)
+	return n, err
+}
+
+func (r *Repository) CountActiveSuperAdmins(ctx context.Context) (int64, error) {
+	var n int64
+	err := r.pool.QueryRow(ctx, `
+		SELECT COUNT(DISTINCT u.id)
+		FROM users u
+		JOIN user_roles ur ON ur.user_id = u.id
+		JOIN roles r ON r.id = ur.role_id
+		WHERE LOWER(r.code) = LOWER($1) AND u.status = 'active'`,
+		model.SystemRoleSuperAdmin,
+	).Scan(&n)
+	return n, err
+}
+
+func (r *Repository) CountActiveUsersInIDs(ctx context.Context, userIDs []uuid.UUID) (int64, error) {
+	if len(userIDs) == 0 {
+		return 0, nil
+	}
+	var n int64
+	err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE id = ANY($1) AND status = 'active'`, userIDs).Scan(&n)
+	return n, err
+}
+
+func (r *Repository) CreateUser(ctx context.Context, u *model.User) error {
+	query := `
+		INSERT INTO users (username, email, display_name, password_hash, status)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, created_at, updated_at`
+	err := r.pool.QueryRow(ctx, query,
+		u.Username, u.Email, u.DisplayName, u.PasswordHash, u.Status,
+	).Scan(&u.ID, &u.CreatedAt, &u.UpdatedAt)
+	if err != nil {
+		return mapErr(err)
+	}
+	if u.Roles == nil {
+		u.Roles = []model.RoleSummary{}
+	}
+	return nil
+}
+
+func (r *Repository) GetUserByUsername(ctx context.Context, username string) (*model.User, error) {
+	query := `
+		SELECT u.id, u.username, u.email, u.display_name, u.password_hash, u.status,
+		       ` + userRolesSubquery + `,
+		       u.last_login_at, u.created_at, u.updated_at
+		FROM users u
+		WHERE LOWER(u.username) = LOWER($1)`
+	u := &model.User{}
+	var rawRoles []byte
+	err := r.pool.QueryRow(ctx, query, username).Scan(
+		&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.PasswordHash,
+		&u.Status, &rawRoles, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt,
+	)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	roles, err := decodeUserRoles(rawRoles)
+	if err != nil {
+		return nil, err
+	}
+	u.Roles = roles
+	return u, nil
+}
+
+func (r *Repository) GetUserByID(ctx context.Context, id uuid.UUID) (*model.User, error) {
+	query := `
+		SELECT u.id, u.username, u.email, u.display_name, u.password_hash, u.status,
+		       ` + userRolesSubquery + `,
+		       u.last_login_at, u.created_at, u.updated_at
+		FROM users u
+		WHERE u.id = $1`
+	u := &model.User{}
+	var rawRoles []byte
+	err := r.pool.QueryRow(ctx, query, id).Scan(
+		&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.PasswordHash,
+		&u.Status, &rawRoles, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt,
+	)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	roles, err := decodeUserRoles(rawRoles)
+	if err != nil {
+		return nil, err
+	}
+	u.Roles = roles
+	return u, nil
+}
+
+func (r *Repository) ListUsers(ctx context.Context, q, status string, page, pageSize int) ([]model.User, int64, error) {
+	where := []string{"1=1"}
+	args := []any{}
+	idx := 1
+
+	if strings.TrimSpace(q) != "" {
+		like := "%" + strings.TrimSpace(q) + "%"
+		where = append(where, fmt.Sprintf("(u.username ILIKE $%d OR u.display_name ILIKE $%d OR u.email ILIKE $%d)", idx, idx, idx))
+		args = append(args, like)
+		idx++
+	}
+	if status == model.UserStatusActive || status == model.UserStatusDisabled {
+		where = append(where, fmt.Sprintf("u.status = $%d", idx))
+		args = append(args, status)
+		idx++
+	}
+
+	whereClause := strings.Join(where, " AND ")
+	var total int64
+	if err := r.pool.QueryRow(ctx, "SELECT COUNT(*) FROM users u WHERE "+whereClause, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	offset := (page - 1) * pageSize
+	args = append(args, pageSize, offset)
+	query := fmt.Sprintf(`
+		SELECT u.id, u.username, u.email, u.display_name, u.password_hash, u.status,
+		       %s,
+		       u.last_login_at, u.created_at, u.updated_at
+		FROM users u
+		WHERE %s
+		ORDER BY u.created_at DESC
+		LIMIT $%d OFFSET $%d`, userRolesSubquery, whereClause, idx, idx+1)
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var users []model.User
+	for rows.Next() {
+		var u model.User
+		var rawRoles []byte
+		if err := rows.Scan(
+			&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.PasswordHash,
+			&u.Status, &rawRoles, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt,
+		); err != nil {
+			return nil, 0, err
+		}
+		roles, err := decodeUserRoles(rawRoles)
+		if err != nil {
+			return nil, 0, err
+		}
+		u.Roles = roles
+		users = append(users, u)
+	}
+	if users == nil {
+		users = []model.User{}
+	}
+	return users, total, rows.Err()
+}
+
+func (r *Repository) UpdateUser(ctx context.Context, u *model.User) error {
+	query := `
+		UPDATE users
+		SET email = $2, display_name = $3, status = $4, updated_at = NOW()
+		WHERE id = $1
+		RETURNING updated_at`
+	err := r.pool.QueryRow(ctx, query, u.ID, u.Email, u.DisplayName, u.Status).Scan(&u.UpdatedAt)
+	return mapErr(err)
+}
+
+func (r *Repository) UpdateUserPassword(ctx context.Context, userID uuid.UUID, hash string) error {
+	tag, err := r.pool.Exec(ctx, `UPDATE users SET password_hash = $2, updated_at = NOW() WHERE id = $1`, userID, hash)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) TouchUserLastLogin(ctx context.Context, userID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `UPDATE users SET last_login_at = NOW() WHERE id = $1`, userID)
+	return err
+}
+
+func (r *Repository) DeleteUser(ctx context.Context, id uuid.UUID) error {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ---------- Apps ----------
+
+func (r *Repository) ListApps(ctx context.Context) ([]model.App, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, code, name, description, match_host, match_path_prefix, access_mode, default_role,
+		       home_url, icon_url, show_in_portal, enabled, sort_order, created_at, updated_at
+		FROM apps
+		ORDER BY sort_order ASC, created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var apps []model.App
+	for rows.Next() {
+		var a model.App
+		if err := rows.Scan(
+			&a.ID, &a.Code, &a.Name, &a.Description, &a.MatchHost, &a.MatchPathPrefix,
+			&a.AccessMode, &a.DefaultRole, &a.HomeURL, &a.IconURL,
+			&a.ShowInPortal, &a.Enabled, &a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		apps = append(apps, a)
+	}
+	if apps == nil {
+		apps = []model.App{}
+	}
+	return apps, rows.Err()
+}
+
+func (r *Repository) GetAppByID(ctx context.Context, id uuid.UUID) (*model.App, error) {
+	a := &model.App{}
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, code, name, description, match_host, match_path_prefix, access_mode, default_role,
+		       home_url, icon_url, show_in_portal, enabled, sort_order, created_at, updated_at
+		FROM apps WHERE id = $1`, id).Scan(
+		&a.ID, &a.Code, &a.Name, &a.Description, &a.MatchHost, &a.MatchPathPrefix,
+		&a.AccessMode, &a.DefaultRole, &a.HomeURL, &a.IconURL,
+		&a.ShowInPortal, &a.Enabled, &a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
+	)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	return a, nil
+}
+
+func (r *Repository) GetAppByCode(ctx context.Context, code string) (*model.App, error) {
+	a := &model.App{}
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, code, name, description, match_host, match_path_prefix, access_mode, default_role,
+		       home_url, icon_url, show_in_portal, enabled, sort_order, created_at, updated_at
+		FROM apps WHERE LOWER(code) = LOWER($1)`, code).Scan(
+		&a.ID, &a.Code, &a.Name, &a.Description, &a.MatchHost, &a.MatchPathPrefix,
+		&a.AccessMode, &a.DefaultRole, &a.HomeURL, &a.IconURL,
+		&a.ShowInPortal, &a.Enabled, &a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
+	)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	return a, nil
+}
+
+func (r *Repository) CreateApp(ctx context.Context, a *model.App) error {
+	query := `
+		INSERT INTO apps (code, name, description, match_host, match_path_prefix, access_mode, default_role,
+		                  home_url, icon_url, show_in_portal, enabled, sort_order)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		RETURNING id, created_at, updated_at`
+	err := r.pool.QueryRow(ctx, query,
+		a.Code, a.Name, a.Description, a.MatchHost, a.MatchPathPrefix,
+		a.AccessMode, a.DefaultRole, a.HomeURL, a.IconURL,
+		a.ShowInPortal, a.Enabled, a.SortOrder,
+	).Scan(&a.ID, &a.CreatedAt, &a.UpdatedAt)
+	return mapErr(err)
+}
+
+func (r *Repository) UpdateApp(ctx context.Context, a *model.App) error {
+	query := `
+		UPDATE apps
+		SET code = $2, name = $3, description = $4, match_host = $5, match_path_prefix = $6,
+		    access_mode = $7, default_role = $8, home_url = $9, icon_url = $10,
+		    show_in_portal = $11, enabled = $12, sort_order = $13, updated_at = NOW()
+		WHERE id = $1
+		RETURNING updated_at`
+	err := r.pool.QueryRow(ctx, query,
+		a.ID, a.Code, a.Name, a.Description, a.MatchHost, a.MatchPathPrefix,
+		a.AccessMode, a.DefaultRole, a.HomeURL, a.IconURL,
+		a.ShowInPortal, a.Enabled, a.SortOrder,
+	).Scan(&a.UpdatedAt)
+	return mapErr(err)
+}
+
+func (r *Repository) DeleteApp(ctx context.Context, id uuid.UUID) error {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM apps WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ---------- Grants ----------
+
+func (r *Repository) GetGrant(ctx context.Context, userID, appID uuid.UUID) (*model.Grant, error) {
+	g := &model.Grant{}
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, user_id, app_id, role, created_at, updated_at
+		FROM user_app_grants
+		WHERE user_id = $1 AND app_id = $2`, userID, appID).Scan(
+		&g.ID, &g.UserID, &g.AppID, &g.Role, &g.CreatedAt, &g.UpdatedAt,
+	)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	return g, nil
+}
+
+func (r *Repository) ListGrants(ctx context.Context, userID, appID *uuid.UUID) ([]model.GrantDetail, error) {
+	where := []string{"1=1"}
+	args := []any{}
+	idx := 1
+	if userID != nil {
+		where = append(where, fmt.Sprintf("g.user_id = $%d", idx))
+		args = append(args, *userID)
+		idx++
+	}
+	if appID != nil {
+		where = append(where, fmt.Sprintf("g.app_id = $%d", idx))
+		args = append(args, *appID)
+		idx++
+	}
+
+	query := fmt.Sprintf(`
+		SELECT g.id, g.user_id, g.app_id, g.role, g.created_at, g.updated_at,
+		       u.username, u.display_name, a.code, a.name
+		FROM user_app_grants g
+		JOIN users u ON u.id = g.user_id
+		JOIN apps a  ON a.id = g.app_id
+		WHERE %s
+		ORDER BY a.sort_order ASC, u.username ASC`, strings.Join(where, " AND "))
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var grants []model.GrantDetail
+	for rows.Next() {
+		var gd model.GrantDetail
+		if err := rows.Scan(
+			&gd.ID, &gd.UserID, &gd.AppID, &gd.Role, &gd.CreatedAt, &gd.UpdatedAt,
+			&gd.Username, &gd.DisplayName, &gd.AppCode, &gd.AppName,
+		); err != nil {
+			return nil, err
+		}
+		grants = append(grants, gd)
+	}
+	if grants == nil {
+		grants = []model.GrantDetail{}
+	}
+	return grants, rows.Err()
+}
+
+func (r *Repository) UpsertGrant(ctx context.Context, userID, appID uuid.UUID, role string) (*model.Grant, error) {
+	g := &model.Grant{}
+	err := r.pool.QueryRow(ctx, `
+		INSERT INTO user_app_grants (user_id, app_id, role)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (user_id, app_id) DO UPDATE
+		SET role = EXCLUDED.role, updated_at = NOW()
+		RETURNING id, user_id, app_id, role, created_at, updated_at`,
+		userID, appID, role,
+	).Scan(&g.ID, &g.UserID, &g.AppID, &g.Role, &g.CreatedAt, &g.UpdatedAt)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	return g, nil
+}
+
+func (r *Repository) DeleteGrant(ctx context.Context, id uuid.UUID) error {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM user_app_grants WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) DeleteGrantByUserAndApp(ctx context.Context, userID, appID uuid.UUID) error {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM user_app_grants WHERE user_id = $1 AND app_id = $2`, userID, appID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) ListPortalAppsForUser(ctx context.Context, user *model.User, superAdminRole string) ([]model.PortalApp, error) {
+	if user.IsSuperAdmin() {
+		rows, err := r.pool.Query(ctx, `
+			SELECT a.id, a.code, a.name, a.description, a.home_url, a.icon_url,
+			       COALESCE(g.role, $2) AS role
+			FROM apps a
+			LEFT JOIN user_app_grants g ON g.app_id = a.id AND g.user_id = $1
+			WHERE a.enabled = TRUE AND a.show_in_portal = TRUE
+			ORDER BY a.sort_order ASC, a.created_at ASC`, user.ID, superAdminRole)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		var list []model.PortalApp
+		for rows.Next() {
+			var p model.PortalApp
+			if err := rows.Scan(&p.ID, &p.Code, &p.Name, &p.Description, &p.HomeURL, &p.IconURL, &p.Role); err != nil {
+				return nil, err
+			}
+			list = append(list, p)
+		}
+		if list == nil {
+			list = []model.PortalApp{}
+		}
+		return list, rows.Err()
+	}
+
+	rows, err := r.pool.Query(ctx, `
+		WITH role_grants AS (
+			SELECT rag.app_id, ARRAY_AGG(rag.app_role) AS app_roles
+			FROM user_roles ur
+			JOIN role_app_grants rag ON rag.role_id = ur.role_id
+			WHERE ur.user_id = $1
+			GROUP BY rag.app_id
+		)
+		SELECT a.id, a.code, a.name, a.description, a.home_url, a.icon_url,
+		       a.default_role,
+		       COALESCE(g.role, '') AS direct_role,
+		       COALESCE(rg.app_roles, '{}'::text[]) AS role_app_roles
+		FROM apps a
+		LEFT JOIN user_app_grants g ON g.app_id = a.id AND g.user_id = $1
+		LEFT JOIN role_grants rg ON rg.app_id = a.id
+		WHERE a.enabled = TRUE
+		  AND a.show_in_portal = TRUE
+		  AND (g.id IS NOT NULL OR rg.app_id IS NOT NULL OR a.access_mode IN ('authenticated', 'public'))
+		ORDER BY a.sort_order ASC, a.created_at ASC`, user.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []model.PortalApp
+	for rows.Next() {
+		var p model.PortalApp
+		var defaultRole, directRole string
+		var roleAppRoles []string
+		if err := rows.Scan(
+			&p.ID, &p.Code, &p.Name, &p.Description, &p.HomeURL, &p.IconURL,
+			&defaultRole, &directRole, &roleAppRoles,
+		); err != nil {
+			return nil, err
+		}
+		switch {
+		case directRole != "":
+			p.Role = directRole
+		case len(roleAppRoles) > 0:
+			p.Role = model.PickHighestAppRole(roleAppRoles)
+		default:
+			p.Role = defaultRole
+		}
+		if p.Role == "" {
+			p.Role = "user"
+		}
+		list = append(list, p)
+	}
+	if list == nil {
+		list = []model.PortalApp{}
+	}
+	return list, rows.Err()
+}
+
+// ---------- Sessions ----------
+
+func (r *Repository) CreateSession(ctx context.Context, s *model.Session) error {
+	query := `
+		INSERT INTO sessions (token_hash, user_id, ip_address, user_agent, expires_at)
+		VALUES ($1, $2, NULLIF($3, '')::inet, $4, $5)
+		RETURNING id, last_active_at, created_at`
+	return r.pool.QueryRow(ctx, query,
+		s.TokenHash, s.UserID, s.IPAddress, s.UserAgent, s.ExpiresAt,
+	).Scan(&s.ID, &s.LastActiveAt, &s.CreatedAt)
+}
+
+func (r *Repository) GetActiveSessionWithUser(ctx context.Context, tokenHash string) (*model.SessionWithUser, error) {
+	query := `
+		SELECT s.id, s.token_hash, s.user_id, COALESCE(HOST(s.ip_address), ''), s.user_agent,
+		       s.expires_at, s.last_active_at, s.revoked_at, s.created_at,
+		       u.id, u.username, u.email, u.display_name, u.password_hash,
+		       u.status, ` + userRolesSubquery + `, u.last_login_at, u.created_at, u.updated_at
+		FROM sessions s
+		JOIN users u ON u.id = s.user_id
+		WHERE s.token_hash = $1
+		  AND s.revoked_at IS NULL
+		  AND s.expires_at > NOW()`
+
+	res := &model.SessionWithUser{}
+	var rawRoles []byte
+	err := r.pool.QueryRow(ctx, query, tokenHash).Scan(
+		&res.Session.ID, &res.Session.TokenHash, &res.Session.UserID, &res.Session.IPAddress,
+		&res.Session.UserAgent, &res.Session.ExpiresAt, &res.Session.LastActiveAt,
+		&res.Session.RevokedAt, &res.Session.CreatedAt,
+		&res.User.ID, &res.User.Username, &res.User.Email, &res.User.DisplayName,
+		&res.User.PasswordHash, &res.User.Status, &rawRoles,
+		&res.User.LastLoginAt, &res.User.CreatedAt, &res.User.UpdatedAt,
+	)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	roles, err := decodeUserRoles(rawRoles)
+	if err != nil {
+		return nil, err
+	}
+	res.User.Roles = roles
+	return res, nil
+}
+
+func (r *Repository) TouchSession(ctx context.Context, sessionID uuid.UUID, newExpiresAt *time.Time) error {
+	if newExpiresAt != nil {
+		_, err := r.pool.Exec(ctx, `UPDATE sessions SET last_active_at = NOW(), expires_at = $2 WHERE id = $1`, sessionID, *newExpiresAt)
+		return err
+	}
+	_, err := r.pool.Exec(ctx, `UPDATE sessions SET last_active_at = NOW() WHERE id = $1`, sessionID)
+	return err
+}
+
+func (r *Repository) RevokeSessionByID(ctx context.Context, sessionID uuid.UUID) error {
+	tag, err := r.pool.Exec(ctx, `UPDATE sessions SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL`, sessionID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) RevokeUserSessionByID(ctx context.Context, userID, sessionID uuid.UUID) error {
+	tag, err := r.pool.Exec(ctx, `UPDATE sessions SET revoked_at = NOW() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`, sessionID, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) RevokeAllUserSessions(ctx context.Context, userID uuid.UUID, exceptSessionID *uuid.UUID) error {
+	if exceptSessionID != nil {
+		_, err := r.pool.Exec(ctx, `
+			UPDATE sessions SET revoked_at = NOW()
+			WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL`, userID, *exceptSessionID)
+		return err
+	}
+	_, err := r.pool.Exec(ctx, `UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`, userID)
+	return err
+}
+
+func (r *Repository) ListUserActiveSessions(ctx context.Context, userID uuid.UUID, currentSessionID uuid.UUID) ([]model.Session, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, user_id, COALESCE(HOST(ip_address), ''), user_agent, expires_at, last_active_at, created_at
+		FROM sessions
+		WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
+		ORDER BY last_active_at DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []model.Session
+	for rows.Next() {
+		var s model.Session
+		if err := rows.Scan(&s.ID, &s.UserID, &s.IPAddress, &s.UserAgent, &s.ExpiresAt, &s.LastActiveAt, &s.CreatedAt); err != nil {
+			return nil, err
+		}
+		s.IsCurrent = s.ID == currentSessionID
+		list = append(list, s)
+	}
+	if list == nil {
+		list = []model.Session{}
+	}
+	return list, rows.Err()
+}
+
+func (r *Repository) ListActiveSessions(ctx context.Context, userID *uuid.UUID, page, pageSize int) ([]model.SessionDetail, int64, error) {
+	where := "s.revoked_at IS NULL AND s.expires_at > NOW()"
+	args := []any{}
+	idx := 1
+	if userID != nil {
+		where += fmt.Sprintf(" AND s.user_id = $%d", idx)
+		args = append(args, *userID)
+		idx++
+	}
+
+	var total int64
+	if err := r.pool.QueryRow(ctx, "SELECT COUNT(*) FROM sessions s WHERE "+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	offset := (page - 1) * pageSize
+	args = append(args, pageSize, offset)
+	query := fmt.Sprintf(`
+		SELECT s.id, s.user_id, COALESCE(HOST(s.ip_address), ''), s.user_agent,
+		       s.expires_at, s.last_active_at, s.created_at,
+		       u.username, u.display_name
+		FROM sessions s
+		JOIN users u ON u.id = s.user_id
+		WHERE %s
+		ORDER BY s.last_active_at DESC
+		LIMIT $%d OFFSET $%d`, where, idx, idx+1)
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var list []model.SessionDetail
+	for rows.Next() {
+		var sd model.SessionDetail
+		if err := rows.Scan(
+			&sd.ID, &sd.UserID, &sd.IPAddress, &sd.UserAgent,
+			&sd.ExpiresAt, &sd.LastActiveAt, &sd.CreatedAt,
+			&sd.Username, &sd.DisplayName,
+		); err != nil {
+			return nil, 0, err
+		}
+		list = append(list, sd)
+	}
+	if list == nil {
+		list = []model.SessionDetail{}
+	}
+	return list, total, rows.Err()
+}
+
+func (r *Repository) CleanupExpiredSessions(ctx context.Context) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `
+		DELETE FROM sessions
+		WHERE expires_at < NOW() - INTERVAL '1 hour'
+		   OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '24 hours')`)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// ---------- Audit Logs ----------
+
+func (r *Repository) CreateAuditLog(ctx context.Context, entry *model.AuditLog) error {
+	metaBytes := []byte("{}")
+	if len(entry.Metadata) > 0 {
+		if b, err := json.Marshal(entry.Metadata); err == nil {
+			metaBytes = b
+		}
+	}
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO audit_logs (actor_id, actor_username, action, target_type, target_id, ip_address, user_agent, metadata)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, '')::inet, $7, $8::jsonb)`,
+		entry.ActorID, entry.ActorUsername, entry.Action, entry.TargetType, entry.TargetID,
+		entry.IPAddress, entry.UserAgent, string(metaBytes),
+	)
+	return err
+}
+
+func (r *Repository) ListAuditLogs(ctx context.Context, actorID *uuid.UUID, action string, page, pageSize int) ([]model.AuditLog, int64, error) {
+	return r.ListAuditLogsFiltered(ctx, actorID, "", action, nil, page, pageSize)
+}
+
+func (r *Repository) ListAuditLogsFiltered(ctx context.Context, actorID *uuid.UUID, actorUsername, action string, since *time.Time, page, pageSize int) ([]model.AuditLog, int64, error) {
+	where := []string{"1=1"}
+	args := []any{}
+	idx := 1
+
+	if actorID != nil {
+		where = append(where, fmt.Sprintf("actor_id = $%d", idx))
+		args = append(args, *actorID)
+		idx++
+	}
+	if strings.TrimSpace(actorUsername) != "" {
+		where = append(where, fmt.Sprintf("LOWER(actor_username) = LOWER($%d)", idx))
+		args = append(args, strings.TrimSpace(actorUsername))
+		idx++
+	}
+	if strings.TrimSpace(action) != "" {
+		where = append(where, fmt.Sprintf("action ILIKE $%d", idx))
+		args = append(args, "%"+strings.TrimSpace(action)+"%")
+		idx++
+	}
+	if since != nil {
+		where = append(where, fmt.Sprintf("created_at >= $%d", idx))
+		args = append(args, *since)
+		idx++
+	}
+
+	whereClause := strings.Join(where, " AND ")
+	var total int64
+	if err := r.pool.QueryRow(ctx, "SELECT COUNT(*) FROM audit_logs WHERE "+whereClause, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	offset := (page - 1) * pageSize
+	args = append(args, pageSize, offset)
+	query := fmt.Sprintf(`
+		SELECT id, actor_id, actor_username, action, target_type, target_id,
+		       COALESCE(HOST(ip_address), ''), user_agent, metadata, created_at
+		FROM audit_logs
+		WHERE %s
+		ORDER BY created_at DESC
+		LIMIT $%d OFFSET $%d`, whereClause, idx, idx+1)
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var logs []model.AuditLog
+	for rows.Next() {
+		var l model.AuditLog
+		var rawMeta []byte
+		if err := rows.Scan(
+			&l.ID, &l.ActorID, &l.ActorUsername, &l.Action, &l.TargetType, &l.TargetID,
+			&l.IPAddress, &l.UserAgent, &rawMeta, &l.CreatedAt,
+		); err != nil {
+			return nil, 0, err
+		}
+		if len(rawMeta) > 0 {
+			_ = json.Unmarshal(rawMeta, &l.Metadata)
+		}
+		if l.Metadata == nil {
+			l.Metadata = map[string]any{}
+		}
+		logs = append(logs, l)
+	}
+	if logs == nil {
+		logs = []model.AuditLog{}
+	}
+	return logs, total, rows.Err()
+}
+
+// GetSecurityAnomalyReport aggregates suspicious login patterns, multi-IP sessions, and recent admin actions.
+func (r *Repository) GetSecurityAnomalyReport(ctx context.Context, windowHours int, minFailures int) (*model.SecurityAnomalyReport, error) {
+	if windowHours <= 0 {
+		windowHours = 24
+	}
+	if windowHours > 720 {
+		windowHours = 720
+	}
+	if minFailures <= 0 {
+		minFailures = 3
+	}
+
+	since := time.Now().Add(-time.Duration(windowHours) * time.Hour)
+	report := &model.SecurityAnomalyReport{
+		WindowHours:        windowHours,
+		GeneratedAt:        time.Now().UTC(),
+		FailedLoginsByIP:   []model.FailedLoginByIP{},
+		FailedLoginsByUser: []model.FailedLoginByUser{},
+		MultiIPActiveUsers: []model.MultiIPSessionUser{},
+		RecentAdminActions: []model.AuditLog{},
+	}
+
+	// 1. Summary stats
+	if err := r.pool.QueryRow(ctx, `
+		SELECT
+			(SELECT COUNT(*) FROM users),
+			(SELECT COUNT(*) FROM users WHERE status = 'active'),
+			(SELECT COUNT(*) FROM users WHERE status = 'disabled'),
+			(SELECT COUNT(DISTINCT u.id)
+			 FROM users u
+			 JOIN user_roles ur ON ur.user_id = u.id
+			 JOIN roles r ON r.id = ur.role_id
+			 WHERE LOWER(r.code) = 'super_admin' AND u.status = 'active'),
+			(SELECT COUNT(*) FROM sessions WHERE revoked_at IS NULL AND expires_at > NOW()),
+			(SELECT COUNT(*) FROM audit_logs WHERE action = 'auth.login' AND created_at >= $1),
+			(SELECT COUNT(*) FROM audit_logs WHERE action = 'auth.login_failed' AND created_at >= $1)
+	`, since).Scan(
+		&report.Summary.TotalUsers,
+		&report.Summary.ActiveUsers,
+		&report.Summary.DisabledUsers,
+		&report.Summary.SuperAdmins,
+		&report.Summary.ActiveSessions,
+		&report.Summary.LoginsInWindow,
+		&report.Summary.FailedInWindow,
+	); err != nil {
+		return nil, err
+	}
+
+	// 2. Failed login bursts grouped by source IP
+	ipRows, err := r.pool.Query(ctx, `
+		SELECT COALESCE(HOST(ip_address), 'unknown') AS ip,
+		       COUNT(*) AS attempts,
+		       ARRAY_AGG(DISTINCT actor_username) FILTER (WHERE actor_username <> '') AS usernames,
+		       MIN(created_at),
+		       MAX(created_at)
+		FROM audit_logs
+		WHERE action = 'auth.login_failed' AND created_at >= $1
+		GROUP BY ip
+		HAVING COUNT(*) >= $2
+		ORDER BY attempts DESC, MAX(created_at) DESC
+		LIMIT 50`, since, minFailures)
+	if err != nil {
+		return nil, err
+	}
+	for ipRows.Next() {
+		var item model.FailedLoginByIP
+		if err := ipRows.Scan(&item.IPAddress, &item.Attempts, &item.Usernames, &item.FirstSeenAt, &item.LastSeenAt); err != nil {
+			ipRows.Close()
+			return nil, err
+		}
+		if item.Usernames == nil {
+			item.Usernames = []string{}
+		}
+		report.FailedLoginsByIP = append(report.FailedLoginsByIP, item)
+	}
+	ipRows.Close()
+	if err := ipRows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 3. Failed login bursts grouped by username
+	userRows, err := r.pool.Query(ctx, `
+		SELECT actor_username,
+		       COUNT(*) AS attempts,
+		       ARRAY_AGG(DISTINCT COALESCE(HOST(ip_address), 'unknown')) AS ips,
+		       MIN(created_at),
+		       MAX(created_at)
+		FROM audit_logs
+		WHERE action = 'auth.login_failed' AND created_at >= $1 AND actor_username <> ''
+		GROUP BY actor_username
+		HAVING COUNT(*) >= $2
+		ORDER BY attempts DESC, MAX(created_at) DESC
+		LIMIT 50`, since, minFailures)
+	if err != nil {
+		return nil, err
+	}
+	for userRows.Next() {
+		var item model.FailedLoginByUser
+		if err := userRows.Scan(&item.Username, &item.Attempts, &item.IPAddresses, &item.FirstSeenAt, &item.LastSeenAt); err != nil {
+			userRows.Close()
+			return nil, err
+		}
+		if item.IPAddresses == nil {
+			item.IPAddresses = []string{}
+		}
+		report.FailedLoginsByUser = append(report.FailedLoginsByUser, item)
+	}
+	userRows.Close()
+	if err := userRows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 4. Users with active sessions from multiple distinct IPs
+	multiRows, err := r.pool.Query(ctx, `
+		SELECT u.id, u.username, u.display_name,
+		       COUNT(DISTINCT COALESCE(HOST(s.ip_address), 'unknown')) AS distinct_ips,
+		       COUNT(*) AS session_count,
+		       ARRAY_AGG(DISTINCT COALESCE(HOST(s.ip_address), 'unknown')) AS ips,
+		       MAX(s.last_active_at)
+		FROM sessions s
+		JOIN users u ON u.id = s.user_id
+		WHERE s.revoked_at IS NULL AND s.expires_at > NOW()
+		GROUP BY u.id, u.username, u.display_name
+		HAVING COUNT(DISTINCT COALESCE(HOST(s.ip_address), 'unknown')) >= 2
+		ORDER BY distinct_ips DESC, MAX(s.last_active_at) DESC
+		LIMIT 50`)
+	if err != nil {
+		return nil, err
+	}
+	for multiRows.Next() {
+		var item model.MultiIPSessionUser
+		if err := multiRows.Scan(
+			&item.UserID, &item.Username, &item.DisplayName,
+			&item.DistinctIPs, &item.SessionCount, &item.IPAddresses, &item.LastActiveAt,
+		); err != nil {
+			multiRows.Close()
+			return nil, err
+		}
+		if item.IPAddresses == nil {
+			item.IPAddresses = []string{}
+		}
+		report.MultiIPActiveUsers = append(report.MultiIPActiveUsers, item)
+	}
+	multiRows.Close()
+	if err := multiRows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 5. Recent sensitive admin / management actions
+	adminRows, err := r.pool.Query(ctx, `
+		SELECT id, actor_id, actor_username, action, target_type, target_id,
+		       COALESCE(HOST(ip_address), ''), user_agent, metadata, created_at
+		FROM audit_logs
+		WHERE created_at >= $1
+		  AND action NOT IN ('auth.login', 'auth.logout', 'auth.login_failed')
+		ORDER BY created_at DESC
+		LIMIT 30`, since)
+	if err != nil {
+		return nil, err
+	}
+	for adminRows.Next() {
+		var l model.AuditLog
+		var rawMeta []byte
+		if err := adminRows.Scan(
+			&l.ID, &l.ActorID, &l.ActorUsername, &l.Action, &l.TargetType, &l.TargetID,
+			&l.IPAddress, &l.UserAgent, &rawMeta, &l.CreatedAt,
+		); err != nil {
+			adminRows.Close()
+			return nil, err
+		}
+		if len(rawMeta) > 0 {
+			_ = json.Unmarshal(rawMeta, &l.Metadata)
+		}
+		if l.Metadata == nil {
+			l.Metadata = map[string]any{}
+		}
+		report.RecentAdminActions = append(report.RecentAdminActions, l)
+	}
+	adminRows.Close()
+	return report, adminRows.Err()
+}
+
+// ---------- MCP Tokens ----------
+
+func (r *Repository) CreateMCPToken(ctx context.Context, t *model.MCPToken) error {
+	query := `
+		INSERT INTO mcp_tokens (token_hash, token_prefix, user_id, name, max_role, ip_address, user_agent, expires_at)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, '')::inet, $7, $8)
+		RETURNING id, created_at`
+	return r.pool.QueryRow(ctx, query,
+		t.TokenHash, t.TokenPrefix, t.UserID, t.Name, t.MaxRole, t.IPAddress, t.UserAgent, t.ExpiresAt,
+	).Scan(&t.ID, &t.CreatedAt)
+}
+
+func (r *Repository) GetActiveMCPTokenWithUser(ctx context.Context, tokenHash string) (*model.MCPTokenWithUser, error) {
+	query := `
+		SELECT t.id, t.token_hash, t.token_prefix, t.user_id, t.name, t.max_role,
+		       COALESCE(HOST(t.ip_address), ''), t.user_agent, t.expires_at, t.last_used_at, t.revoked_at, t.created_at,
+		       u.id, u.username, u.email, u.display_name, u.password_hash,
+		       u.status, ` + userRolesSubquery + `, u.last_login_at, u.created_at, u.updated_at
+		FROM mcp_tokens t
+		JOIN users u ON u.id = t.user_id
+		WHERE t.token_hash = $1
+		  AND t.revoked_at IS NULL
+		  AND t.expires_at > NOW()`
+
+	res := &model.MCPTokenWithUser{}
+	var rawRoles []byte
+	err := r.pool.QueryRow(ctx, query, tokenHash).Scan(
+		&res.Token.ID, &res.Token.TokenHash, &res.Token.TokenPrefix, &res.Token.UserID,
+		&res.Token.Name, &res.Token.MaxRole, &res.Token.IPAddress, &res.Token.UserAgent,
+		&res.Token.ExpiresAt, &res.Token.LastUsedAt, &res.Token.RevokedAt, &res.Token.CreatedAt,
+		&res.User.ID, &res.User.Username, &res.User.Email, &res.User.DisplayName,
+		&res.User.PasswordHash, &res.User.Status, &rawRoles,
+		&res.User.LastLoginAt, &res.User.CreatedAt, &res.User.UpdatedAt,
+	)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	roles, err := decodeUserRoles(rawRoles)
+	if err != nil {
+		return nil, err
+	}
+	res.User.Roles = roles
+	return res, nil
+}
+
+func (r *Repository) TouchMCPToken(ctx context.Context, tokenID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `UPDATE mcp_tokens SET last_used_at = NOW() WHERE id = $1`, tokenID)
+	return err
+}
+
+func (r *Repository) ListUserActiveMCPTokens(ctx context.Context, userID uuid.UUID) ([]model.MCPToken, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, token_prefix, user_id, name, max_role,
+		       COALESCE(HOST(ip_address), ''), user_agent, expires_at, last_used_at, created_at
+		FROM mcp_tokens
+		WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
+		ORDER BY created_at DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []model.MCPToken
+	for rows.Next() {
+		var t model.MCPToken
+		if err := rows.Scan(
+			&t.ID, &t.TokenPrefix, &t.UserID, &t.Name, &t.MaxRole,
+			&t.IPAddress, &t.UserAgent, &t.ExpiresAt, &t.LastUsedAt, &t.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		list = append(list, t)
+	}
+	if list == nil {
+		list = []model.MCPToken{}
+	}
+	return list, rows.Err()
+}
+
+func (r *Repository) RevokeMCPTokenByHash(ctx context.Context, tokenHash string) (*model.MCPTokenWithUser, error) {
+	twu, err := r.GetActiveMCPTokenWithUser(ctx, tokenHash)
+	if err != nil {
+		return nil, err
+	}
+	_, err = r.pool.Exec(ctx, `UPDATE mcp_tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL`, twu.Token.ID)
+	if err != nil {
+		return nil, err
+	}
+	return twu, nil
+}
+
+func (r *Repository) RevokeUserMCPTokenByID(ctx context.Context, userID, tokenID uuid.UUID) error {
+	tag, err := r.pool.Exec(ctx, `UPDATE mcp_tokens SET revoked_at = NOW() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`, tokenID, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) RevokeAllUserMCPTokens(ctx context.Context, userID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `UPDATE mcp_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`, userID)
+	return err
+}
+
+func (r *Repository) CleanupExpiredMCPTokens(ctx context.Context) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `
+		DELETE FROM mcp_tokens
+		WHERE expires_at < NOW() - INTERVAL '1 hour'
+		   OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '24 hours')`)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// ---------- OAuth 2.1 for MCP ----------
+
+func (r *Repository) CreateOAuthClient(ctx context.Context, c *model.OAuthClient) error {
+	return r.pool.QueryRow(ctx, `
+		INSERT INTO oauth_clients (client_id, client_name, redirect_uris, token_endpoint_auth_method)
+		VALUES ($1, $2, $3, $4)
+		RETURNING created_at`,
+		c.ClientID, c.ClientName, c.RedirectURIs, c.TokenEndpointAuthMethod,
+	).Scan(&c.CreatedAt)
+}
+
+func (r *Repository) GetOAuthClient(ctx context.Context, clientID string) (*model.OAuthClient, error) {
+	c := &model.OAuthClient{}
+	err := r.pool.QueryRow(ctx, `
+		SELECT client_id, client_name, redirect_uris, token_endpoint_auth_method, created_at
+		FROM oauth_clients
+		WHERE client_id = $1`, clientID).Scan(
+		&c.ClientID, &c.ClientName, &c.RedirectURIs, &c.TokenEndpointAuthMethod, &c.CreatedAt,
+	)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	return c, nil
+}
+
+func (r *Repository) CreateOAuthCode(ctx context.Context, code *model.OAuthCode) error {
+	return r.pool.QueryRow(ctx, `
+		INSERT INTO oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, code_challenge_method, max_role, resource, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING id, created_at`,
+		code.CodeHash, code.ClientID, code.UserID, code.RedirectURI,
+		code.CodeChallenge, code.CodeChallengeMethod, code.MaxRole, code.Resource, code.ExpiresAt,
+	).Scan(&code.ID, &code.CreatedAt)
+}
+
+// ConsumeOAuthCode atomically marks a valid, unused authorization code as used and returns it.
+func (r *Repository) ConsumeOAuthCode(ctx context.Context, codeHash string) (*model.OAuthCode, error) {
+	c := &model.OAuthCode{}
+	err := r.pool.QueryRow(ctx, `
+		UPDATE oauth_codes
+		SET used_at = NOW()
+		WHERE code_hash = $1 AND used_at IS NULL AND expires_at > NOW()
+		RETURNING id, code_hash, client_id, user_id, redirect_uri, code_challenge, code_challenge_method, max_role, resource, expires_at, used_at, created_at`,
+		codeHash,
+	).Scan(
+		&c.ID, &c.CodeHash, &c.ClientID, &c.UserID, &c.RedirectURI,
+		&c.CodeChallenge, &c.CodeChallengeMethod, &c.MaxRole, &c.Resource,
+		&c.ExpiresAt, &c.UsedAt, &c.CreatedAt,
+	)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	return c, nil
+}
+
+func (r *Repository) CreateOAuthRefreshToken(ctx context.Context, rt *model.OAuthRefreshToken) error {
+	return r.pool.QueryRow(ctx, `
+		INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, max_role, expires_at)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, created_at`,
+		rt.TokenHash, rt.ClientID, rt.UserID, rt.MaxRole, rt.ExpiresAt,
+	).Scan(&rt.ID, &rt.CreatedAt)
+}
+
+func (r *Repository) ConsumeOAuthRefreshToken(ctx context.Context, tokenHash string) (*model.OAuthRefreshToken, error) {
+	rt := &model.OAuthRefreshToken{}
+	err := r.pool.QueryRow(ctx, `
+		UPDATE oauth_refresh_tokens
+		SET revoked_at = NOW()
+		WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()
+		RETURNING id, token_hash, client_id, user_id, max_role, expires_at, revoked_at, created_at`,
+		tokenHash,
+	).Scan(
+		&rt.ID, &rt.TokenHash, &rt.ClientID, &rt.UserID, &rt.MaxRole,
+		&rt.ExpiresAt, &rt.RevokedAt, &rt.CreatedAt,
+	)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	return rt, nil
+}
+
+func (r *Repository) RevokeAllUserOAuthRefreshTokens(ctx context.Context, userID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `UPDATE oauth_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`, userID)
+	return err
+}
+
+func (r *Repository) CleanupExpiredOAuthRecords(ctx context.Context) error {
+	_, _ = r.pool.Exec(ctx, `DELETE FROM oauth_codes WHERE expires_at < NOW() - INTERVAL '1 hour' OR used_at IS NOT NULL`)
+	_, err := r.pool.Exec(ctx, `DELETE FROM oauth_refresh_tokens WHERE expires_at < NOW() - INTERVAL '1 hour' OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '24 hours')`)
+	return err
+}

@@ -1,0 +1,1026 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"vouch/internal/model"
+	"vouch/internal/repository"
+	"vouch/internal/security"
+	"vouch/internal/service"
+)
+
+func auditUA(authCtx *model.MCPAuthContext) string {
+	if authCtx != nil && authCtx.TokenName != "" {
+		return mcpUserAgent + "/" + authCtx.TokenName
+	}
+	return mcpUserAgent
+}
+
+func (s *Server) registerPrompts() {
+	s.prompts = []promptSpec{
+		{
+			def: promptDef{
+				Name:        "security-anomaly-audit",
+				Description: "对 Vouch 近期认证日志与在线会话执行异常分析，输出风险等级与可执行的账号/权限处置方案",
+				Arguments: []promptArg{
+					{Name: "window_hours", Description: "分析时间窗口（小时，默认 24）", Required: false},
+				},
+			},
+			build: func(args map[string]string) string {
+				hours := strings.TrimSpace(args["window_hours"])
+				if hours == "" {
+					hours = "24"
+				}
+				return fmt.Sprintf(`请对 Vouch 认证中心最近 %s 小时内的安全状态执行异常分析：
+1. 调用 analyze_security_anomalies(window_hours=%s) 获取总体概览、高频登录失败 IP/账号、多 IP 并发在线会话以及高危管理操作。
+2. 对发现的异常账号或 IP，调用 list_audit_logs 和 get_user_detail 深入核查上下文（登录时间、User-Agent、当前权限范围）。
+3. 按风险等级（高/中/低）总结发现，并给出明确、最小影响的处置建议（例如 kick_user_sessions、update_user 禁用账号、revoke_app_access 收缩权限或 reset_user_password）。
+4. 除非用户明确授权自动处置，否则先汇报分析结论和拟执行动作，等待确认后再调用变更类工具。`, hours, hours)
+			},
+		},
+		{
+			def: promptDef{
+				Name:        "permission-review",
+				Description: "巡检全站用户、受保护应用与权限授权，识别过度授权与潜在暴露面",
+			},
+			build: func(_ map[string]string) string {
+				return `请对 Vouch 当前的账号与权限配置进行最小权限原则（Least Privilege）审查：
+1. 调用 list_users、list_apps 和 list_grants 获取全部用户、应用及授权关系。
+2. 检查是否存在：过多的超级管理员账号、配置为 public 或 authenticated 的敏感应用、已禁用但仍保留授权的账号、长期未登录账号。
+3. 输出结构化巡检报告，并列出建议调整的权限变更清单。`
+			},
+		},
+	}
+}
+
+func (s *Server) registerTools() {
+	s.tools = []toolSpec{
+		// ==================== A. 异常分析与安全巡检（auditor） ====================
+		{
+			requiredRole: model.MCPRoleAuditor,
+			def: toolDef{
+				Name:        "analyze_security_anomalies",
+				Description: "[角色: auditor+] 生成 Vouch 安全异常分析报告：聚合时间窗口内的高频登录失败 IP/账号（爆破/撞库）、多 IP 同时在线账号（疑似会话劫持或共享）、近期敏感管理变更以及全局统计指标。",
+				InputSchema: objSchema(map[string]any{
+					"window_hours": map[string]any{"type": "integer", "description": "分析时间窗口（小时），默认 24，最大 720"},
+					"min_failures": map[string]any{"type": "integer", "description": "判定为高频登录失败的最小次数阈值，默认 3"},
+				}),
+				Annotations: toolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, _ *model.MCPAuthContext, raw json.RawMessage, _ string) (any, error) {
+				var in struct {
+					WindowHours int `json:"window_hours"`
+					MinFailures int `json:"min_failures"`
+				}
+				_ = json.Unmarshal(raw, &in)
+				return s.svc.AdminSecurityAnomalyReport(ctx, in.WindowHours, in.MinFailures)
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAuditor,
+			def: toolDef{
+				Name:        "list_audit_logs",
+				Description: "[角色: auditor+] 查询审计日志明细，支持按操作人用户名、动作关键词（如 auth.login_failed / user.update / grant.upsert）和最近小时数筛选，用于异常溯源。",
+				InputSchema: objSchema(map[string]any{
+					"actor_username": map[string]any{"type": "string", "description": "按操作人/尝试登录用户名精确过滤"},
+					"action":         map[string]any{"type": "string", "description": "按动作模糊匹配，如 auth.login_failed"},
+					"since_hours":    map[string]any{"type": "integer", "description": "仅查询最近 N 小时内的日志"},
+					"limit":          map[string]any{"type": "integer", "description": "返回条数上限（默认 50，最大 100）"},
+				}),
+				Annotations: toolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, _ *model.MCPAuthContext, raw json.RawMessage, _ string) (any, error) {
+				var in struct {
+					ActorUsername string `json:"actor_username"`
+					Action        string `json:"action"`
+					SinceHours    int    `json:"since_hours"`
+					Limit         int    `json:"limit"`
+				}
+				_ = json.Unmarshal(raw, &in)
+				if in.Limit <= 0 || in.Limit > 100 {
+					in.Limit = 50
+				}
+				var since *time.Time
+				if in.SinceHours > 0 {
+					t := time.Now().Add(-time.Duration(in.SinceHours) * time.Hour)
+					since = &t
+				}
+				logs, total, err := s.svc.AdminListAuditLogsFiltered(ctx, nil, in.ActorUsername, in.Action, since, 1, in.Limit)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"total": total, "logs": logs}, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAuditor,
+			def: toolDef{
+				Name:        "list_active_sessions",
+				Description: "[角色: auditor+] 查看当前活跃在线会话（包含来源 IP、User-Agent、最近活跃时间与过期时间），可按用户名过滤。",
+				InputSchema: objSchema(map[string]any{
+					"username": map[string]any{"type": "string", "description": "可选，仅查看指定用户的在线会话"},
+					"limit":    map[string]any{"type": "integer", "description": "返回条数上限，默认 50"},
+				}),
+				Annotations: toolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, _ *model.MCPAuthContext, raw json.RawMessage, _ string) (any, error) {
+				var in struct {
+					Username string `json:"username"`
+					Limit    int    `json:"limit"`
+				}
+				_ = json.Unmarshal(raw, &in)
+				if in.Limit <= 0 || in.Limit > 100 {
+					in.Limit = 50
+				}
+				var uid *uuid.UUID
+				if strings.TrimSpace(in.Username) != "" {
+					u, err := s.resolveUser(ctx, in.Username)
+					if err != nil {
+						return nil, err
+					}
+					uid = &u.ID
+				}
+				sessions, total, err := s.svc.AdminListSessions(ctx, uid, 1, in.Limit)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"total": total, "sessions": sessions}, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAuditor,
+			def: toolDef{
+				Name:        "list_users",
+				Description: "[角色: auditor+] 列出或搜索 Vouch 用户账号列表，可按关键词与状态（active/disabled）筛选。",
+				InputSchema: objSchema(map[string]any{
+					"q":      map[string]any{"type": "string", "description": "搜索用户名、显示名或邮箱"},
+					"status": map[string]any{"type": "string", "enum": []string{"active", "disabled"}, "description": "账号状态过滤"},
+					"limit":  map[string]any{"type": "integer", "description": "返回条数上限，默认 50"},
+				}),
+				Annotations: toolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, _ *model.MCPAuthContext, raw json.RawMessage, _ string) (any, error) {
+				var in struct {
+					Q      string `json:"q"`
+					Status string `json:"status"`
+					Limit  int    `json:"limit"`
+				}
+				_ = json.Unmarshal(raw, &in)
+				if in.Limit <= 0 || in.Limit > 100 {
+					in.Limit = 50
+				}
+				users, total, err := s.svc.AdminListUsers(ctx, in.Q, in.Status, 1, in.Limit)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"total": total, "users": users}, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAuditor,
+			def: toolDef{
+				Name:        "get_user_detail",
+				Description: "[角色: auditor+] 查看指定用户的完整档案、所有应用授权以及当前活跃在线会话。",
+				InputSchema: objSchema(map[string]any{
+					"username": map[string]any{"type": "string", "description": "用户名或用户 UUID"},
+				}, "username"),
+				Annotations: toolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, _ *model.MCPAuthContext, raw json.RawMessage, _ string) (any, error) {
+				var in struct {
+					Username string `json:"username"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				u, err := s.resolveUser(ctx, in.Username)
+				if err != nil {
+					return nil, err
+				}
+				fullUser, grants, err := s.svc.AdminGetUser(ctx, u.ID)
+				if err != nil {
+					return nil, err
+				}
+				sessions, _, err := s.svc.AdminListSessions(ctx, &u.ID, 1, 50)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{
+					"user":            fullUser,
+					"grants":          grants,
+					"active_sessions": sessions,
+				}, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAuditor,
+			def: toolDef{
+				Name:        "list_apps",
+				Description: "[角色: auditor+] 列出所有受保护的业务应用及其域名/路径匹配规则、访问策略（restricted/authenticated/public）和启用状态。",
+				InputSchema: objSchema(map[string]any{}),
+				Annotations: toolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, _ *model.MCPAuthContext, _ json.RawMessage, _ string) (any, error) {
+				apps, err := s.svc.AdminListApps(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"apps": apps}, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAuditor,
+			def: toolDef{
+				Name:        "list_grants",
+				Description: "[角色: auditor+] 查询用户与应用的权限映射列表，支持按 username 和/或 app_code 过滤。",
+				InputSchema: objSchema(map[string]any{
+					"username": map[string]any{"type": "string", "description": "可选，用户名或 UUID"},
+					"app_code": map[string]any{"type": "string", "description": "可选，应用 code 或 UUID"},
+				}),
+				Annotations: toolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, _ *model.MCPAuthContext, raw json.RawMessage, _ string) (any, error) {
+				var in struct {
+					Username string `json:"username"`
+					AppCode  string `json:"app_code"`
+				}
+				_ = json.Unmarshal(raw, &in)
+				var uid, aid *uuid.UUID
+				if strings.TrimSpace(in.Username) != "" {
+					u, err := s.resolveUser(ctx, in.Username)
+					if err != nil {
+						return nil, err
+					}
+					uid = &u.ID
+				}
+				if strings.TrimSpace(in.AppCode) != "" {
+					a, err := s.resolveApp(ctx, in.AppCode)
+					if err != nil {
+						return nil, err
+					}
+					aid = &a.ID
+				}
+				grants, err := s.svc.AdminListGrants(ctx, uid, aid)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"grants": grants}, nil
+			},
+		},
+
+		// ==================== B. 应急处置与权限调整（operator） ====================
+		{
+			requiredRole: model.MCPRoleOperator,
+			def: toolDef{
+				Name:        "kick_user_sessions",
+				Description: "[角色: operator+] 强制下线指定用户的全部在线会话（不禁用账号），适用于多 IP 异常登录或会话泄露的快速止损。",
+				InputSchema: objSchema(map[string]any{
+					"username": map[string]any{"type": "string", "description": "目标用户名或 UUID"},
+				}, "username"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					Username string `json:"username"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				target, err := s.resolveUser(ctx, in.Username)
+				if err != nil {
+					return nil, err
+				}
+				if authCtx.EffectiveRole != model.MCPRoleAdmin && target.IsSuperAdmin() {
+					return nil, errors.New("权限不足：operator 角色不能操作超级管理员账号")
+				}
+				if err := s.svc.AdminRevokeAllUserSessions(ctx, authCtx.User, target.ID, ip, auditUA(authCtx)); err != nil {
+					return nil, err
+				}
+				return map[string]any{"username": target.Username, "revoked": "all_active_sessions"}, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleOperator,
+			def: toolDef{
+				Name:        "revoke_session",
+				Description: "[角色: operator+] 按 session_id 精准吊销单个可疑在线会话。",
+				InputSchema: objSchema(map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "要下线的会话 UUID"},
+				}, "session_id"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					SessionID string `json:"session_id"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				sid, err := uuid.Parse(strings.TrimSpace(in.SessionID))
+				if err != nil {
+					return nil, errors.New("无效的 session_id")
+				}
+				if err := s.svc.AdminRevokeSession(ctx, authCtx.User, sid, ip, auditUA(authCtx)); err != nil {
+					return nil, err
+				}
+				return map[string]any{"session_id": sid.String(), "revoked": true}, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleOperator,
+			def: toolDef{
+				Name:        "update_user",
+				Description: "[角色: operator+] 更新用户信息或启用/禁用账号（禁用立即踢出全部会话与 MCP Token），也可传入 role_codes 更新角色。注：仅 admin 角色可操作超级管理员账号或分配系统内置角色。",
+				InputSchema: objSchema(map[string]any{
+					"username":     map[string]any{"type": "string", "description": "目标用户名或 UUID"},
+					"display_name": map[string]any{"type": "string", "description": "可选，新的显示名"},
+					"email":        map[string]any{"type": "string", "description": "可选，新的邮箱"},
+					"status":       map[string]any{"type": "string", "enum": []string{"active", "disabled"}, "description": "可选，active 或 disabled"},
+					"role_codes":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选，全量替换所属角色 code/UUID（分配 super_admin 需 admin 角色）"},
+				}, "username"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					Username    string    `json:"username"`
+					DisplayName *string   `json:"display_name"`
+					Email       *string   `json:"email"`
+					Status      *string   `json:"status"`
+					RoleCodes   *[]string `json:"role_codes"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				target, err := s.resolveUser(ctx, in.Username)
+				if err != nil {
+					return nil, err
+				}
+				if authCtx.EffectiveRole != model.MCPRoleAdmin && target.IsSuperAdmin() {
+					return nil, errors.New("权限不足：operator 角色不能修改超级管理员账号")
+				}
+				upd := service.UpdateUserInput{
+					DisplayName: target.DisplayName,
+					Email:       target.Email,
+					Status:      target.Status,
+				}
+				if in.DisplayName != nil {
+					upd.DisplayName = *in.DisplayName
+				}
+				if in.Email != nil {
+					upd.Email = *in.Email
+				}
+				if in.Status != nil {
+					upd.Status = *in.Status
+				}
+				if in.RoleCodes != nil {
+					ids := make([]uuid.UUID, 0, len(*in.RoleCodes))
+					for _, ref := range *in.RoleCodes {
+						role, err := s.resolveRole(ctx, ref)
+						if err != nil {
+							return nil, err
+						}
+						if authCtx.EffectiveRole != model.MCPRoleAdmin && role.IsSystem {
+							return nil, fmt.Errorf("权限不足：仅 admin 角色可分配系统内置角色 %q", role.Code)
+						}
+						ids = append(ids, role.ID)
+					}
+					upd.RoleIDs = &ids
+				}
+				return s.svc.AdminUpdateUser(ctx, authCtx.User, target.ID, upd, ip, auditUA(authCtx))
+			},
+		},
+		{
+			requiredRole: model.MCPRoleOperator,
+			def: toolDef{
+				Name:        "grant_app_access",
+				Description: "[角色: operator+] 为用户授予或更新指定应用的访问权限与角色（写入下游 X-User-Role）。注：修改 vouch-mcp 自身权限需要 admin 角色。",
+				InputSchema: objSchema(map[string]any{
+					"username": map[string]any{"type": "string", "description": "用户名或用户 UUID"},
+					"app_code": map[string]any{"type": "string", "description": "应用 code 或应用 UUID"},
+					"role":     map[string]any{"type": "string", "description": "应用内角色，如 admin / editor / user / viewer（默认 user）"},
+				}, "username", "app_code"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					Username string `json:"username"`
+					AppCode  string `json:"app_code"`
+					Role     string `json:"role"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				u, err := s.resolveUser(ctx, in.Username)
+				if err != nil {
+					return nil, err
+				}
+				a, err := s.resolveApp(ctx, in.AppCode)
+				if err != nil {
+					return nil, err
+				}
+				// Prevent privilege escalation by operators modifying vouch-mcp grants.
+				if strings.EqualFold(a.Code, model.MCPAppCode) && authCtx.EffectiveRole != model.MCPRoleAdmin {
+					return nil, errors.New("权限不足：仅 admin 角色可修改 vouch-mcp 的权限授权")
+				}
+				g, err := s.svc.AdminUpsertGrant(ctx, authCtx.User, u.ID, a.ID, in.Role, ip, auditUA(authCtx))
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{
+					"grant":    g,
+					"username": u.Username,
+					"app_code": a.Code,
+				}, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleOperator,
+			def: toolDef{
+				Name:        "revoke_app_access",
+				Description: "[角色: operator+] 撤销用户对指定应用的访问权限（支持按 username + app_code 或 grant_id 撤销）。注：撤销 vouch-mcp 权限需要 admin 角色。",
+				InputSchema: objSchema(map[string]any{
+					"username": map[string]any{"type": "string", "description": "用户名或 UUID（与 app_code 配合使用）"},
+					"app_code": map[string]any{"type": "string", "description": "应用 code 或 UUID（与 username 配合使用）"},
+					"grant_id": map[string]any{"type": "string", "description": "可选，直接指定授权记录 UUID"},
+				}),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					Username string `json:"username"`
+					AppCode  string `json:"app_code"`
+					GrantID  string `json:"grant_id"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				if strings.TrimSpace(in.GrantID) != "" {
+					if authCtx.EffectiveRole != model.MCPRoleAdmin {
+						return nil, errors.New("operator 角色请通过 username + app_code 指定撤销对象")
+					}
+					gid, err := uuid.Parse(strings.TrimSpace(in.GrantID))
+					if err != nil {
+						return nil, errors.New("无效的 grant_id")
+					}
+					if err := s.svc.AdminDeleteGrant(ctx, authCtx.User, gid, ip, auditUA(authCtx)); err != nil {
+						return nil, err
+					}
+					return map[string]any{"revoked": true, "grant_id": gid.String()}, nil
+				}
+				if strings.TrimSpace(in.Username) == "" || strings.TrimSpace(in.AppCode) == "" {
+					return nil, errors.New("请提供 grant_id，或同时提供 username 与 app_code")
+				}
+				u, err := s.resolveUser(ctx, in.Username)
+				if err != nil {
+					return nil, err
+				}
+				a, err := s.resolveApp(ctx, in.AppCode)
+				if err != nil {
+					return nil, err
+				}
+				if strings.EqualFold(a.Code, model.MCPAppCode) && authCtx.EffectiveRole != model.MCPRoleAdmin {
+					return nil, errors.New("权限不足：仅 admin 角色可撤销 vouch-mcp 的权限授权")
+				}
+				if err := s.svc.AdminDeleteGrantByUserAndApp(ctx, authCtx.User, u.ID, a.ID, ip, auditUA(authCtx)); err != nil {
+					return nil, err
+				}
+				return map[string]any{"revoked": true, "username": u.Username, "app_code": a.Code}, nil
+			},
+		},
+
+		// ==================== C. 高危管理操作（admin） ====================
+		{
+			requiredRole: model.MCPRoleAdmin,
+			def: toolDef{
+				Name:        "create_user",
+				Description: "[角色: admin] 创建新的 Vouch 用户账号。支持手动指定密码或设置 generate_password=true 自动生成高强度随机密码，并可通过 role_codes 指定初始角色（如 super_admin / family / guest）。",
+				InputSchema: objSchema(map[string]any{
+					"username":          map[string]any{"type": "string", "description": "用户名（2-64位字母、数字、._-）"},
+					"display_name":      map[string]any{"type": "string", "description": "显示名称"},
+					"email":             map[string]any{"type": "string", "description": "邮箱地址"},
+					"password":          map[string]any{"type": "string", "description": "初始密码（至少8位）；留空且 generate_password=true 时自动生成"},
+					"generate_password": map[string]any{"type": "boolean", "description": "是否自动生成随机强密码"},
+					"role_codes":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选，初始角色 code/UUID 列表（如 [\"family\"] 或 [\"super_admin\"]）"},
+				}, "username"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					Username         string   `json:"username"`
+					DisplayName      string   `json:"display_name"`
+					Email            string   `json:"email"`
+					Password         string   `json:"password"`
+					GeneratePassword bool     `json:"generate_password"`
+					RoleCodes        []string `json:"role_codes"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				pwd := in.Password
+				generated := false
+				if pwd == "" && in.GeneratePassword {
+					var err error
+					pwd, err = security.GenerateRandomPassword(20)
+					if err != nil {
+						return nil, err
+					}
+					generated = true
+				}
+				roleIDs := make([]uuid.UUID, 0, len(in.RoleCodes))
+				for _, ref := range in.RoleCodes {
+					role, err := s.resolveRole(ctx, ref)
+					if err != nil {
+						return nil, err
+					}
+					roleIDs = append(roleIDs, role.ID)
+				}
+				u, err := s.svc.AdminCreateUser(ctx, authCtx.User, service.CreateUserInput{
+					Username:    in.Username,
+					DisplayName: in.DisplayName,
+					Email:       in.Email,
+					Password:    pwd,
+					RoleIDs:     roleIDs,
+				}, ip, auditUA(authCtx))
+				if err != nil {
+					return nil, err
+				}
+				res := map[string]any{"user": u}
+				if generated {
+					res["generated_password"] = pwd
+				}
+				return res, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAdmin,
+			def: toolDef{
+				Name:        "reset_user_password",
+				Description: "[角色: admin] 重置指定用户的密码，并立即踢出其所有在线会话与 MCP Token。",
+				InputSchema: objSchema(map[string]any{
+					"username":          map[string]any{"type": "string", "description": "目标用户名或 UUID"},
+					"new_password":      map[string]any{"type": "string", "description": "新密码（至少8位）"},
+					"generate_password": map[string]any{"type": "boolean", "description": "是否自动生成随机强密码"},
+				}, "username"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					Username         string `json:"username"`
+					NewPassword      string `json:"new_password"`
+					GeneratePassword bool   `json:"generate_password"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				target, err := s.resolveUser(ctx, in.Username)
+				if err != nil {
+					return nil, err
+				}
+				pwd := in.NewPassword
+				generated := false
+				if pwd == "" && in.GeneratePassword {
+					pwd, err = security.GenerateRandomPassword(20)
+					if err != nil {
+						return nil, err
+					}
+					generated = true
+				}
+				if err := s.svc.AdminResetPassword(ctx, authCtx.User, target.ID, pwd, ip, auditUA(authCtx)); err != nil {
+					return nil, err
+				}
+				res := map[string]any{
+					"username":         target.Username,
+					"sessions_revoked": true,
+				}
+				if generated {
+					res["generated_password"] = pwd
+				}
+				return res, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAdmin,
+			def: toolDef{
+				Name:        "delete_user",
+				Description: "[角色: admin] 永久删除指定用户账号及其所有会话、MCP Token 与应用授权（禁止删除最后一个活跃超级管理员）。",
+				InputSchema: objSchema(map[string]any{
+					"username": map[string]any{"type": "string", "description": "要删除的用户名或 UUID"},
+				}, "username"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					Username string `json:"username"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				target, err := s.resolveUser(ctx, in.Username)
+				if err != nil {
+					return nil, err
+				}
+				if err := s.svc.AdminDeleteUser(ctx, authCtx.User, target.ID, ip, auditUA(authCtx)); err != nil {
+					return nil, err
+				}
+				return map[string]any{"deleted_username": target.Username, "deleted_id": target.ID.String()}, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAdmin,
+			def: toolDef{
+				Name:        "create_app",
+				Description: "[角色: admin] 注册一个新的受保护业务应用到 Vouch。",
+				InputSchema: objSchema(map[string]any{
+					"code":              map[string]any{"type": "string", "description": "应用唯一标识，如 app1"},
+					"name":              map[string]any{"type": "string", "description": "应用展示名称"},
+					"match_host":        map[string]any{"type": "string", "description": "匹配域名，如 app1.yourdomain.com"},
+					"match_path_prefix": map[string]any{"type": "string", "description": "路径前缀，默认 /"},
+					"access_mode":       map[string]any{"type": "string", "enum": []string{"restricted", "authenticated", "public"}, "description": "访问模式，默认 restricted"},
+					"default_role":      map[string]any{"type": "string", "description": "默认透传角色，默认 user"},
+					"home_url":          map[string]any{"type": "string", "description": "门户入口 URL"},
+					"description":       map[string]any{"type": "string", "description": "应用描述"},
+					"show_in_portal":    map[string]any{"type": "boolean", "description": "是否在应用门户展示，默认 true"},
+					"enabled":           map[string]any{"type": "boolean", "description": "是否启用，默认 true"},
+				}, "code", "name", "match_host"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					Code            string `json:"code"`
+					Name            string `json:"name"`
+					Description     string `json:"description"`
+					MatchHost       string `json:"match_host"`
+					MatchPathPrefix string `json:"match_path_prefix"`
+					AccessMode      string `json:"access_mode"`
+					DefaultRole     string `json:"default_role"`
+					HomeURL         string `json:"home_url"`
+					ShowInPortal    *bool  `json:"show_in_portal"`
+					Enabled         *bool  `json:"enabled"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				showPortal := true
+				if in.ShowInPortal != nil {
+					showPortal = *in.ShowInPortal
+				}
+				enabled := true
+				if in.Enabled != nil {
+					enabled = *in.Enabled
+				}
+				return s.svc.AdminCreateApp(ctx, authCtx.User, service.AppInput{
+					Code:            in.Code,
+					Name:            in.Name,
+					Description:     in.Description,
+					MatchHost:       in.MatchHost,
+					MatchPathPrefix: in.MatchPathPrefix,
+					AccessMode:      in.AccessMode,
+					DefaultRole:     in.DefaultRole,
+					HomeURL:         in.HomeURL,
+					ShowInPortal:    showPortal,
+					Enabled:         enabled,
+					SortOrder:       100,
+				}, ip, auditUA(authCtx))
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAdmin,
+			def: toolDef{
+				Name:        "update_app",
+				Description: "[角色: admin] 修改受保护应用的访问策略（如从 public/authenticated 收紧为 restricted）、启停状态或匹配规则。",
+				InputSchema: objSchema(map[string]any{
+					"app_code":          map[string]any{"type": "string", "description": "目标应用 code 或 UUID"},
+					"name":              map[string]any{"type": "string"},
+					"description":       map[string]any{"type": "string"},
+					"match_host":        map[string]any{"type": "string"},
+					"match_path_prefix": map[string]any{"type": "string"},
+					"access_mode":       map[string]any{"type": "string", "enum": []string{"restricted", "authenticated", "public"}},
+					"default_role":      map[string]any{"type": "string"},
+					"home_url":          map[string]any{"type": "string"},
+					"show_in_portal":    map[string]any{"type": "boolean"},
+					"enabled":           map[string]any{"type": "boolean"},
+				}, "app_code"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					AppCode         string  `json:"app_code"`
+					Name            *string `json:"name"`
+					Description     *string `json:"description"`
+					MatchHost       *string `json:"match_host"`
+					MatchPathPrefix *string `json:"match_path_prefix"`
+					AccessMode      *string `json:"access_mode"`
+					DefaultRole     *string `json:"default_role"`
+					HomeURL         *string `json:"home_url"`
+					ShowInPortal    *bool   `json:"show_in_portal"`
+					Enabled         *bool   `json:"enabled"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				existing, err := s.resolveApp(ctx, in.AppCode)
+				if err != nil {
+					return nil, err
+				}
+				upd := service.AppInput{
+					Code:            existing.Code,
+					Name:            existing.Name,
+					Description:     existing.Description,
+					MatchHost:       existing.MatchHost,
+					MatchPathPrefix: existing.MatchPathPrefix,
+					AccessMode:      existing.AccessMode,
+					DefaultRole:     existing.DefaultRole,
+					HomeURL:         existing.HomeURL,
+					IconURL:         existing.IconURL,
+					ShowInPortal:    existing.ShowInPortal,
+					Enabled:         existing.Enabled,
+					SortOrder:       existing.SortOrder,
+				}
+				if in.Name != nil {
+					upd.Name = *in.Name
+				}
+				if in.Description != nil {
+					upd.Description = *in.Description
+				}
+				if in.MatchHost != nil {
+					upd.MatchHost = *in.MatchHost
+				}
+				if in.MatchPathPrefix != nil {
+					upd.MatchPathPrefix = *in.MatchPathPrefix
+				}
+				if in.AccessMode != nil {
+					upd.AccessMode = *in.AccessMode
+				}
+				if in.DefaultRole != nil {
+					upd.DefaultRole = *in.DefaultRole
+				}
+				if in.HomeURL != nil {
+					upd.HomeURL = *in.HomeURL
+				}
+				if in.ShowInPortal != nil {
+					upd.ShowInPortal = *in.ShowInPortal
+				}
+				if in.Enabled != nil {
+					upd.Enabled = *in.Enabled
+				}
+				return s.svc.AdminUpdateApp(ctx, authCtx.User, existing.ID, upd, ip, auditUA(authCtx))
+			},
+		},
+
+		// ==================== D. 轻量角色管理（auditor / operator / admin） ====================
+		{
+			requiredRole: model.MCPRoleAuditor,
+			def: toolDef{
+				Name:        "list_roles",
+				Description: "[角色: auditor+] 列出所有轻量角色（权限包），包含每个角色绑定的应用列表与成员列表。",
+				InputSchema: objSchema(map[string]any{}),
+				Annotations: toolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, _ *model.MCPAuthContext, _ json.RawMessage, _ string) (any, error) {
+				roles, err := s.svc.AdminListRoles(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"roles": roles}, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleOperator,
+			def: toolDef{
+				Name:        "set_user_roles",
+				Description: "[角色: operator+] 全量设置指定用户所属的角色（权限包）列表，用于按角色批量授予或收回多个公网应用权限。",
+				InputSchema: objSchema(map[string]any{
+					"username":   map[string]any{"type": "string", "description": "用户名或用户 UUID"},
+					"role_codes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "角色 code 或 UUID 列表（传空数组将清空该用户的所有角色）"},
+				}, "username", "role_codes"),
+				Annotations: toolAnnotations{IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					Username  string   `json:"username"`
+					RoleCodes []string `json:"role_codes"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				u, err := s.resolveUser(ctx, in.Username)
+				if err != nil {
+					return nil, err
+				}
+				if authCtx.EffectiveRole != model.MCPRoleAdmin && u.IsSuperAdmin() {
+					return nil, errors.New("权限不足：仅 admin 角色可修改超级管理员的所属角色")
+				}
+				roleIDs := make([]uuid.UUID, 0, len(in.RoleCodes))
+				for _, ref := range in.RoleCodes {
+					role, err := s.resolveRole(ctx, ref)
+					if err != nil {
+						return nil, err
+					}
+					if authCtx.EffectiveRole != model.MCPRoleAdmin && role.IsSystem {
+						return nil, fmt.Errorf("权限不足：仅 admin 角色可分配系统内置角色 %q", role.Code)
+					}
+					roleIDs = append(roleIDs, role.ID)
+				}
+				roles, err := s.svc.AdminSetUserRoles(ctx, authCtx.User, u.ID, roleIDs, ip, auditUA(authCtx))
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"username": u.Username, "roles": roles}, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAdmin,
+			def: toolDef{
+				Name:        "upsert_role",
+				Description: "[角色: admin] 创建或更新一个轻量角色（权限包），并可同时设置其绑定的应用权限集合。",
+				InputSchema: objSchema(map[string]any{
+					"code":        map[string]any{"type": "string", "description": "角色唯一标识，如 family / guest"},
+					"name":        map[string]any{"type": "string", "description": "角色显示名称，如 家庭成员"},
+					"description": map[string]any{"type": "string", "description": "角色说明"},
+					"apps": map[string]any{
+						"type":        "array",
+						"description": "可选：若提供，将全量替换该角色绑定的应用列表",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"app_code": map[string]any{"type": "string", "description": "应用 code 或 UUID"},
+								"app_role": map[string]any{"type": "string", "description": "透传给下游 X-User-Role 的值，默认 user"},
+							},
+							"required": []string{"app_code"},
+						},
+					},
+				}, "code", "name"),
+				Annotations: toolAnnotations{IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					Code        string `json:"code"`
+					Name        string `json:"name"`
+					Description string `json:"description"`
+					Apps        *[]struct {
+						AppCode string `json:"app_code"`
+						AppRole string `json:"app_role"`
+					} `json:"apps"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				var appsPtr *[]model.RoleAppGrant
+				if in.Apps != nil {
+					grants := make([]model.RoleAppGrant, 0, len(*in.Apps))
+					for _, item := range *in.Apps {
+						a, err := s.resolveApp(ctx, item.AppCode)
+						if err != nil {
+							return nil, err
+						}
+						grants = append(grants, model.RoleAppGrant{
+							AppID:   a.ID,
+							AppRole: item.AppRole,
+						})
+					}
+					appsPtr = &grants
+				}
+				existing, err := s.svc.AdminGetRoleByCode(ctx, in.Code)
+				if err == nil && existing != nil {
+					return s.svc.AdminUpdateRole(ctx, authCtx.User, existing.ID, service.RoleInput{
+						Code:        in.Code,
+						Name:        in.Name,
+						Description: in.Description,
+						Apps:        appsPtr,
+					}, ip, auditUA(authCtx))
+				}
+				if err != nil && !errors.Is(err, repository.ErrNotFound) {
+					return nil, err
+				}
+				return s.svc.AdminCreateRole(ctx, authCtx.User, service.RoleInput{
+					Code:        in.Code,
+					Name:        in.Name,
+					Description: in.Description,
+					Apps:        appsPtr,
+				}, ip, auditUA(authCtx))
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAdmin,
+			def: toolDef{
+				Name:        "delete_role",
+				Description: "[角色: admin] 删除指定轻量角色（权限包），并自动解除其成员与应用的绑定关系。",
+				InputSchema: objSchema(map[string]any{
+					"role_code": map[string]any{"type": "string", "description": "角色 code 或 UUID"},
+				}, "role_code"),
+				Annotations: toolAnnotations{DestructiveHint: true},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					RoleCode string `json:"role_code"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				role, err := s.resolveRole(ctx, in.RoleCode)
+				if err != nil {
+					return nil, err
+				}
+				if err := s.svc.AdminDeleteRole(ctx, authCtx.User, role.ID, ip, auditUA(authCtx)); err != nil {
+					return nil, err
+				}
+				return map[string]any{"deleted": true, "role_code": role.Code}, nil
+			},
+		},
+	}
+
+	s.toolMap = make(map[string]toolSpec, len(s.tools))
+	for _, t := range s.tools {
+		s.toolMap[t.def.Name] = t
+	}
+}
+
+func (s *Server) resolveUser(ctx context.Context, ref string) (*model.User, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, errors.New("username 不能为空")
+	}
+	if id, err := uuid.Parse(ref); err == nil {
+		u, err := s.svc.AdminGetUserByID(ctx, id)
+		if err == nil {
+			return u, nil
+		}
+		if !errors.Is(err, repository.ErrNotFound) {
+			return nil, err
+		}
+	}
+	u, err := s.svc.AdminGetUserByUsername(ctx, ref)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, fmt.Errorf("用户 %q 不存在", ref)
+		}
+		return nil, err
+	}
+	return u, nil
+}
+
+func (s *Server) resolveApp(ctx context.Context, ref string) (*model.App, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, errors.New("app_code 不能为空")
+	}
+	if id, err := uuid.Parse(ref); err == nil {
+		a, err := s.svc.AdminGetAppByID(ctx, id)
+		if err == nil {
+			return a, nil
+		}
+		if !errors.Is(err, repository.ErrNotFound) {
+			return nil, err
+		}
+	}
+	a, err := s.svc.AdminGetAppByCode(ctx, ref)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, fmt.Errorf("应用 %q 不存在", ref)
+		}
+		return nil, err
+	}
+	return a, nil
+}
+
+func (s *Server) resolveRole(ctx context.Context, ref string) (*model.RoleDetail, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, errors.New("role_code 不能为空")
+	}
+	if id, err := uuid.Parse(ref); err == nil {
+		role, err := s.svc.AdminGetRole(ctx, id)
+		if err == nil {
+			return role, nil
+		}
+		if !errors.Is(err, repository.ErrNotFound) {
+			return nil, err
+		}
+	}
+	role, err := s.svc.AdminGetRoleByCode(ctx, ref)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, fmt.Errorf("角色 %q 不存在", ref)
+		}
+		return nil, err
+	}
+	return role, nil
+}
+
+func objSchema(props map[string]any, required ...string) map[string]any {
+	s := map[string]any{
+		"type":       "object",
+		"properties": props,
+	}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
+}

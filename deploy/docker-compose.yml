@@ -1,0 +1,40 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vouch
+      POSTGRES_USER: vouch
+      POSTGRES_PASSWORD: vouch_dev_pass
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vouch"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  vouch:
+    build:
+      context: ..
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      VOUCH_LISTEN_ADDR: "0.0.0.0:8080"
+      VOUCH_DATABASE_URL: "postgres://vouch:vouch_dev_pass@postgres:5432/vouch?sslmode=disable"
+      VOUCH_PUBLIC_URL: "http://localhost:8080"
+      VOUCH_COOKIE_DOMAIN: ""
+      VOUCH_COOKIE_SECURE: "false"
+      VOUCH_ALLOWED_REDIRECT_DOMAINS: "localhost"
+      VOUCH_TRUSTED_PROXIES: "127.0.0.1/32,::1/128,172.16.0.0/12"
+      VOUCH_INIT_ADMIN_USER: "admin"
+      VOUCH_INIT_ADMIN_PASSWORD: "ChangeMe123!"
+
+volumes:
+  pgdata:

@@ -1,0 +1,18 @@
+[Unit]
+Description=Vouch Unified Auth Center
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=vouch
+Group=vouch
+EnvironmentFile=/etc/vouch/vouch.env
+ExecStart=/usr/local/bin/vouch
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

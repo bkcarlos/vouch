@@ -1,305 +1,290 @@
-# 下游业务系统接入代码示例
+# 自研业务系统 OIDC 接入代码示例
 
-所有示例均遵循 Vouch 请求头契约：
-- 以 `X-User-Id`（UUID）作为业务系统内稳定的用户标识；
-- 对 `X-User-Display-Name` 执行 **Query Unescape** 解码（Vouch 服务端使用 Go `url.QueryEscape` 编码，空格为 `+`，非 ASCII 字符为 `%XX`）；
-- 防御性校验受保护路由必须存在 `X-User-Id`；
-- 本地无网关开发时可通过显式开关注入 Mock 身份（生产环境绝不可开启）。
+所有示例均对接 Vouch 标准 OpenID Connect 1.0 端点：
+- 通过 Discovery（`<VOUCH_PUBLIC_URL>/.well-known/openid-configuration`）自动获取授权、令牌、JWKS 与 UserInfo 端点；
+- 使用 `RS256` JWKS 校验 `id_token` 签名与 `iss` / `aud` / `exp` / `nonce`；
+- 以不可变的 `sub`（UUID）作为业务系统内用户主键，并读取 `preferred_username`、`name`、`email`、`roles`、`app_role`。
 
 ---
 
-## 1. Go（`net/http` / `chi` / `gin` 通用提取逻辑）
+## 1. Go（`coreos/go-oidc/v3` + `golang.org/x/oauth2`）
 
 ```go
-package vouchauth
+package vouchoidc
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"strings"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/oauth2"
 )
 
-type User struct {
-	ID          string
-	Username    string
-	DisplayName string
-	Email       string
-	Role        string
-	AppCode     string
+type Claims struct {
+	Sub               string   `json:"sub"`
+	PreferredUsername string   `json:"preferred_username"`
+	Name              string   `json:"name"`
+	Email             string   `json:"email"`
+	EmailVerified     bool     `json:"email_verified"`
+	Roles             []string `json:"roles"`
+	AppCode           string   `json:"app_code"`
+	AppRole           string   `json:"app_role"`
+	Nonce             string   `json:"nonce"`
 }
 
-type ctxKey struct{}
-
-func UserFromContext(ctx context.Context) (*User, bool) {
-	u, ok := ctx.Value(ctxKey{}).(*User)
-	return u, ok && u != nil
+type Client struct {
+	IssuerURL    string
+	Provider     *oidc.Provider
+	Verifier     *oidc.IDTokenVerifier
+	OAuth2Config oauth2.Config
 }
 
-// ExtractUser reads Vouch-injected identity headers from the request.
-func ExtractUser(r *http.Request) *User {
-	id := strings.TrimSpace(r.Header.Get("X-User-Id"))
-	if id == "" {
-		// Optional local dev fallback (never set VOUCH_DEV_MOCK=true in production)
-		if os.Getenv("VOUCH_DEV_MOCK") == "true" {
-			return &User{
-				ID:          envOr("VOUCH_DEV_USER_ID", "00000000-0000-0000-0000-000000000001"),
-				Username:    envOr("VOUCH_DEV_USER_NAME", "dev"),
-				DisplayName: envOr("VOUCH_DEV_DISPLAY_NAME", "Local Dev"),
-				Email:       envOr("VOUCH_DEV_EMAIL", "dev@localhost"),
-				Role:        envOr("VOUCH_DEV_ROLE", "admin"),
-				AppCode:     envOr("VOUCH_DEV_APP", "dev-app"),
-			}
-		}
-		return nil
+func New(ctx context.Context, issuerURL, clientID, clientSecret, redirectURL string) (*Client, error) {
+	provider, err := oidc.NewProvider(ctx, issuerURL)
+	if err != nil {
+		return nil, fmt.Errorf("discover Vouch OIDC: %w", err)
 	}
-
-	rawDisplay := r.Header.Get("X-User-Display-Name")
-	displayName, err := url.QueryUnescape(rawDisplay)
-	if err != nil || displayName == "" {
-		displayName = rawDisplay
-	}
-	username := strings.TrimSpace(r.Header.Get("X-User-Name"))
-	if displayName == "" {
-		displayName = username
-	}
-
-	return &User{
-		ID:          id,
-		Username:    username,
-		DisplayName: displayName,
-		Email:       strings.TrimSpace(r.Header.Get("X-User-Email")),
-		Role:        strings.TrimSpace(r.Header.Get("X-User-Role")),
-		AppCode:     strings.TrimSpace(r.Header.Get("X-Vouch-App")),
-	}
+	return &Client{
+		IssuerURL: issuerURL,
+		Provider:  provider,
+		Verifier:  provider.Verifier(&oidc.Config{ClientID: clientID}),
+		OAuth2Config: oauth2.Config{
+			ClientID:     clientID,
+			ClientSecret: clientSecret,
+			RedirectURL:  redirectURL,
+			Endpoint:     provider.Endpoint(),
+			Scopes:       []string{oidc.ScopeOpenID, "profile", "email", "roles"},
+		},
+	}, nil
 }
 
-func RequireAuth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u := ExtractUser(r)
-		if u == nil {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, u)))
-	})
+// AuthURL 生成带 state、nonce 与 PKCE S256 的授权跳转地址。
+// 调用方须将 state、nonce、verifier 存入 HttpOnly/SameSite=Lax 短期 Cookie 或服务端 Session。
+func (c *Client) AuthURL() (authURL, state, nonce, verifier string) {
+	state = randomURLToken(24)
+	nonce = randomURLToken(24)
+	verifier = oauth2.GenerateVerifier()
+	authURL = c.OAuth2Config.AuthCodeURL(
+		state,
+		oidc.Nonce(nonce),
+		oauth2.S256ChallengeOption(verifier),
+	)
+	return authURL, state, nonce, verifier
 }
 
-func RequireRole(allowed ...string) func(http.Handler) http.Handler {
-	set := make(map[string]struct{}, len(allowed))
-	for _, r := range allowed {
-		set[strings.ToLower(r)] = struct{}{}
+// ExchangeAndVerify 处理 OIDC 回调：换取 Token 并验签 ID Token。
+func (c *Client) ExchangeAndVerify(ctx context.Context, code, verifier, expectedNonce string) (*Claims, string, error) {
+	tok, err := c.OAuth2Config.Exchange(ctx, code, oauth2.VerifierOption(verifier))
+	if err != nil {
+		return nil, "", fmt.Errorf("exchange code: %w", err)
 	}
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			u, ok := UserFromContext(r.Context())
-			if !ok {
-				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-				return
-			}
-			if _, pass := set[strings.ToLower(u.Role)]; !pass {
-				http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
+	rawIDToken, ok := tok.Extra("id_token").(string)
+	if !ok || rawIDToken == "" {
+		return nil, "", fmt.Errorf("missing id_token in token response")
 	}
+	idToken, err := c.Verifier.Verify(ctx, rawIDToken)
+	if err != nil {
+		return nil, "", fmt.Errorf("verify id_token: %w", err)
+	}
+	var claims Claims
+	if err := idToken.Claims(&claims); err != nil {
+		return nil, "", fmt.Errorf("parse id_token claims: %w", err)
+	}
+	if expectedNonce != "" && claims.Nonce != expectedNonce {
+		return nil, "", fmt.Errorf("nonce mismatch")
+	}
+	return &claims, rawIDToken, nil
 }
 
-func envOr(k, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-		return v
+// LogoutURL 构造标准 RP-Initiated Logout 跳转链接。
+func (c *Client) LogoutURL(idTokenHint, postLogoutRedirectURI string) string {
+	q := url.Values{}
+	if idTokenHint != "" {
+		q.Set("id_token_hint", idTokenHint)
 	}
-	return fallback
+	if postLogoutRedirectURI != "" {
+		q.Set("post_logout_redirect_uri", postLogoutRedirectURI)
+	}
+	return c.IssuerURL + "/oauth/logout?" + q.Encode()
 }
+
+func randomURLToken(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+var _ http.Handler
 ```
 
 ---
 
-## 2. Node.js / TypeScript（Express / Fastify / Next.js Route Handler）
+## 2. Node.js / TypeScript
+
+### 2.1 Auth.js / NextAuth.js（Next.js / SvelteKit / Express）
 
 ```ts
-export interface VouchUser {
-  id: string;
-  username: string;
-  displayName: string;
-  email: string;
-  role: string;
-  appCode: string;
+import type { OIDCConfig } from "@auth/core/providers";
+
+interface VouchProfile {
+  sub: string;
+  preferred_username: string;
+  name?: string;
+  email?: string;
+  roles?: string[];
+  app_code?: string;
+  app_role?: string;
 }
 
-function decodeQueryValue(raw: string | undefined): string {
-  if (!raw) return "";
-  try {
-    // Vouch encodes X-User-Display-Name with Go url.QueryEscape (spaces -> '+')
-    return decodeURIComponent(raw.replace(/\+/g, " "));
-  } catch {
-    return raw;
-  }
-}
-
-export function extractVouchUser(
-  getHeader: (name: string) => string | string[] | null | undefined,
-): VouchUser | null {
-  const first = (name: string): string => {
-    const v = getHeader(name);
-    if (Array.isArray(v)) return (v[0] ?? "").trim();
-    return (v ?? "").trim();
-  };
-
-  const id = first("x-user-id");
-  if (!id) {
-    if (process.env.NODE_ENV === "development" && process.env.VOUCH_DEV_MOCK === "true") {
-      return {
-        id: process.env.VOUCH_DEV_USER_ID || "00000000-0000-0000-0000-000000000001",
-        username: process.env.VOUCH_DEV_USER_NAME || "dev",
-        displayName: process.env.VOUCH_DEV_DISPLAY_NAME || "Local Dev",
-        email: process.env.VOUCH_DEV_EMAIL || "dev@localhost",
-        role: process.env.VOUCH_DEV_ROLE || "admin",
-        appCode: process.env.VOUCH_DEV_APP || "dev-app",
-      };
-    }
-    return null;
-  }
-
-  const username = first("x-user-name");
-  const displayName = decodeQueryValue(first("x-user-display-name")) || username;
-
+export function VouchProvider(): OIDCConfig<VouchProfile> {
   return {
-    id,
-    username,
-    displayName,
-    email: first("x-user-email"),
-    role: first("x-user-role") || "user",
-    appCode: first("x-vouch-app"),
+    id: "vouch",
+    name: "Vouch",
+    type: "oidc",
+    issuer: process.env.VOUCH_ISSUER_URL, // e.g. https://auth.example.com
+    clientId: process.env.VOUCH_CLIENT_ID!,
+    clientSecret: process.env.VOUCH_CLIENT_SECRET!,
+    authorization: {
+      params: { scope: "openid profile email roles" },
+    },
+    profile(profile) {
+      return {
+        id: profile.sub,
+        name: profile.name || profile.preferred_username,
+        email: profile.email || null,
+        username: profile.preferred_username,
+        roles: profile.roles ?? [],
+        appRole: profile.app_role ?? "user",
+      };
+    },
   };
 }
 ```
 
-Express 中间件用法：
+### 2.2 后端校验 Vouch Bearer Access Token（JWT + JWKS，使用 `jose`）
+
+当 SPA 或外部服务携带 Vouch 签发的 OIDC `access_token` 访问你的独立后端 API 时，可直接用 JWKS 验签（无需每次请求都查 Vouch）：
+
 ```ts
-import type { Request, Response, NextFunction } from "express";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
-export function requireVouchAuth(req: Request, res: Response, next: NextFunction) {
-  const user = extractVouchUser((name) => req.headers[name]);
-  if (!user) {
-    return res.status(401).json({ error: "unauthorized" });
-  }
-  (req as Request & { user: VouchUser }).user = user;
-  next();
-}
-```
+const VOUCH_ISSUER = process.env.VOUCH_ISSUER_URL!; // https://auth.example.com
+const VOUCH_CLIENT_ID = process.env.VOUCH_CLIENT_ID!;
+const jwks = createRemoteJWKSet(new URL(`${VOUCH_ISSUER}/.well-known/jwks.json`));
 
-Next.js App Router（`headers()`）用法：
-```ts
-import { headers } from "next/headers";
-
-export async function getCurrentUser() {
-  const h = await headers();
-  return extractVouchUser((name) => h.get(name));
+export async function verifyVouchAccessToken(token: string) {
+  const { payload } = await jwtVerify(token, jwks, {
+    issuer: VOUCH_ISSUER,
+    audience: VOUCH_CLIENT_ID,
+    algorithms: ["RS256"],
+  });
+  return {
+    id: String(payload.sub),
+    username: String(payload.preferred_username || ""),
+    roles: Array.isArray(payload.roles) ? (payload.roles as string[]) : [],
+    appRole: String(payload.app_role || ""),
+    scope: String(payload.scope || ""),
+  };
 }
 ```
 
 ---
 
-## 3. Python（FastAPI）
+## 3. Python（FastAPI + `authlib`）
 
 ```python
 import os
-from dataclasses import dataclass
-from urllib.parse import unquote_plus
-from fastapi import Depends, HTTPException, Request, status
+from authlib.integrations.starlette_client import OAuth
+from fastapi import FastAPI, Request
+from fastapi.responses import RedirectResponse
+from starlette.middleware.sessions import SessionMiddleware
+
+app = FastAPI()
+app.add_middleware(SessionMiddleware, secret_key=os.environ["APP_SESSION_SECRET"])
+
+VOUCH_ISSUER = os.environ["VOUCH_ISSUER_URL"].rstrip("/")  # https://auth.example.com
+
+oauth = OAuth()
+oauth.register(
+    name="vouch",
+    server_metadata_url=f"{VOUCH_ISSUER}/.well-known/openid-configuration",
+    client_id=os.environ["VOUCH_CLIENT_ID"],
+    client_secret=os.environ["VOUCH_CLIENT_SECRET"],
+    client_kwargs={
+        "scope": "openid profile email roles",
+        "code_challenge_method": "S256",
+    },
+)
 
 
-@dataclass(frozen=True)
-class VouchUser:
-    id: str
-    username: str
-    display_name: str
-    email: str
-    role: str
-    app_code: str
+@app.get("/auth/login")
+async def login(request: Request):
+    redirect_uri = request.url_for("auth_callback")
+    return await oauth.vouch.authorize_redirect(request, redirect_uri)
 
 
-def get_optional_user(request: Request) -> VouchUser | None:
-    user_id = request.headers.get("x-user-id", "").strip()
-    if not user_id:
-        if os.getenv("VOUCH_DEV_MOCK") == "true":
-            return VouchUser(
-                id=os.getenv("VOUCH_DEV_USER_ID", "00000000-0000-0000-0000-000000000001"),
-                username=os.getenv("VOUCH_DEV_USER_NAME", "dev"),
-                display_name=os.getenv("VOUCH_DEV_DISPLAY_NAME", "Local Dev"),
-                email=os.getenv("VOUCH_DEV_EMAIL", "dev@localhost"),
-                role=os.getenv("VOUCH_DEV_ROLE", "admin"),
-                app_code=os.getenv("VOUCH_DEV_APP", "dev-app"),
-            )
-        return None
+@app.get("/auth/callback", name="auth_callback")
+async def auth_callback(request: Request):
+    token = await oauth.vouch.authorize_access_token(request)
+    claims = token["userinfo"]  # authlib 自动通过 JWKS 验签 id_token
+    request.session["user"] = {
+        "id": claims["sub"],
+        "username": claims.get("preferred_username", ""),
+        "name": claims.get("name", ""),
+        "email": claims.get("email", ""),
+        "roles": claims.get("roles", []),
+        "app_role": claims.get("app_role", "user"),
+    }
+    request.session["id_token"] = token.get("id_token", "")
+    return RedirectResponse("/")
 
-    username = request.headers.get("x-user-name", "").strip()
-    raw_display = request.headers.get("x-user-display-name", "")
-    display_name = unquote_plus(raw_display).strip() or username
 
-    return VouchUser(
-        id=user_id,
-        username=username,
-        display_name=display_name,
-        email=request.headers.get("x-user-email", "").strip(),
-        role=request.headers.get("x-user-role", "user").strip() or "user",
-        app_code=request.headers.get("x-vouch-app", "").strip(),
+@app.get("/auth/logout")
+async def logout(request: Request):
+    id_token = request.session.pop("id_token", "")
+    request.session.clear()
+    post_logout = str(request.base_url)
+    return RedirectResponse(
+        f"{VOUCH_ISSUER}/oauth/logout?id_token_hint={id_token}&post_logout_redirect_uri={post_logout}"
     )
-
-
-def require_user(user: VouchUser | None = Depends(get_optional_user)) -> VouchUser:
-    if user is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="unauthorized")
-    return user
-
-
-def require_roles(*allowed_roles: str):
-    allowed = {r.lower() for r in allowed_roles}
-
-    def dependency(user: VouchUser = Depends(require_user)) -> VouchUser:
-        if user.role.lower() not in allowed:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="forbidden")
-        return user
-
-    return dependency
 ```
 
 ---
 
-## 4. 前端 SPA 拦截器与导航（TypeScript）
+## 4. 纯前端 SPA（`oidc-client-ts` + Public PKCE `S256`）
 
-1. **业务后端提供 `/api/me`**：把后端从 `X-User-*` 解析出的当前用户信息返回给前端展示（前端无法直接读取 `HttpOnly` 的 `vouch_session` Cookie，也无法直接读取请求头）。
-2. **统一 `fetch` 包装处理会话过期**：
+适用于无后端的纯单页应用：在 Vouch `/admin/apps` 中将「Token 端点认证方式」设为 **`none`（公开客户端，强制 PKCE）**，无需 `client_secret`。
 
 ```ts
-const VOUCH_PUBLIC_URL = import.meta.env.VITE_VOUCH_PUBLIC_URL || "https://auth.yourdomain.com";
+import { UserManager, WebStorageStateStore } from "oidc-client-ts";
 
-export async function apiFetch<T>(input: RequestInfo | URL, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers);
-  // 显式要求 JSON，确保 Vouch/网关对异步接口返回 401/403 而非 302 HTML
-  if (!headers.has("Accept")) {
-    headers.set("Accept", "application/json");
-  }
+export const userManager = new UserManager({
+  authority: import.meta.env.VITE_VOUCH_ISSUER_URL, // https://auth.example.com
+  client_id: import.meta.env.VITE_VOUCH_CLIENT_ID,
+  redirect_uri: `${window.location.origin}/auth/callback`,
+  post_logout_redirect_uri: `${window.location.origin}/`,
+  response_type: "code",
+  scope: "openid profile email roles",
+  userStore: new WebStorageStateStore({ store: window.sessionStorage }),
+});
 
-  const res = await fetch(input, { ...init, headers, credentials: "same-origin" });
-
-  if (res.status === 401) {
-    const redirect = encodeURIComponent(window.location.href);
-    window.location.href = `${VOUCH_PUBLIC_URL}/login?redirect=${redirect}`;
-    throw new Error("Session expired, redirecting to Vouch login");
-  }
-
-  if (!res.ok) {
-    throw new Error(`API error: ${res.status}`);
-  }
-  return res.json() as Promise<T>;
+// 发起登录
+export function login() {
+  return userManager.signinRedirect();
 }
 
-// 跳转到 Vouch 应用门户 / 个人中心（用于切换应用、修改密码、退出登录）
-export function openVouchPortal() {
-  window.location.href = `${VOUCH_PUBLIC_URL}/portal`;
+// 回调页（/auth/callback）处理
+export async function handleCallback() {
+  const user = await userManager.signinRedirectCallback();
+  return user.profile; // { sub, preferred_username, name, email, roles, app_role }
+}
+
+// 单点登出
+export function logout() {
+  return userManager.signoutRedirect();
 }
 ```

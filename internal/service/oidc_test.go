@@ -105,9 +105,8 @@ func TestValidatePromptAndMaxAge(t *testing.T) {
 	}
 }
 
-func TestNormalizeAppInputUnifiedForwardAuthAndOIDC(t *testing.T) {
-	// Pure OIDC app (no Forward Auth match_host) must be accepted.
-	pureOIDC := AppInput{
+func TestNormalizeAppInputOIDC(t *testing.T) {
+	oidcApp := AppInput{
 		Code: "grafana",
 		Name: "Grafana",
 		OIDC: &AppOIDCInput{
@@ -116,26 +115,26 @@ func TestNormalizeAppInputUnifiedForwardAuthAndOIDC(t *testing.T) {
 			TokenEndpointAuthMethod: model.OAuthAuthMethodNone,
 		},
 	}
-	if err := normalizeAppInput(&pureOIDC, false); err != nil {
-		t.Fatalf("pure OIDC app should be valid, got %v", err)
+	if err := normalizeAppInput(&oidcApp); err != nil {
+		t.Fatalf("OIDC app should be valid, got %v", err)
 	}
-	if pureOIDC.OIDC.ClientID != "grafana" {
-		t.Fatalf("ClientID should default to app code, got %q", pureOIDC.OIDC.ClientID)
+	if oidcApp.OIDC.ClientID != "grafana" {
+		t.Fatalf("ClientID should default to app code, got %q", oidcApp.OIDC.ClientID)
 	}
-	if !pureOIDC.OIDC.RequirePKCE {
+	if !oidcApp.OIDC.RequirePKCE {
 		t.Fatalf("public client (none) must enforce RequirePKCE=true")
 	}
-	if len(pureOIDC.OIDC.AllowedScopes) == 0 || pureOIDC.OIDC.IDTokenTTLSeconds != defaultOIDCIDTokenTTL {
-		t.Fatalf("expected default scopes and TTLs to be populated: %+v", pureOIDC.OIDC)
+	if len(oidcApp.OIDC.AllowedScopes) == 0 || oidcApp.OIDC.IDTokenTTLSeconds != defaultOIDCIDTokenTTL {
+		t.Fatalf("expected default scopes and TTLs to be populated: %+v", oidcApp.OIDC)
 	}
 
-	// App with neither Forward Auth nor OIDC must be rejected.
-	neither := AppInput{
-		Code: "empty",
-		Name: "Empty",
+	// Internal RBAC/portal app without OIDC (e.g. vouch-mcp) should remain valid.
+	internalApp := AppInput{
+		Code: "vouch-mcp",
+		Name: "Vouch MCP",
 	}
-	if err := normalizeAppInput(&neither, false); err == nil {
-		t.Fatalf("expected app without Forward Auth or OIDC to be rejected")
+	if err := normalizeAppInput(&internalApp); err != nil {
+		t.Fatalf("internal non-OIDC app should be valid, got %v", err)
 	}
 
 	// Invalid non-localhost HTTP redirect URI must be rejected.
@@ -147,7 +146,7 @@ func TestNormalizeAppInputUnifiedForwardAuthAndOIDC(t *testing.T) {
 			RedirectURIs: []string{"http://evil.example.com/cb"},
 		},
 	}
-	if err := normalizeAppInput(&bad, false); err == nil {
+	if err := normalizeAppInput(&bad); err == nil {
 		t.Fatalf("expected non-localhost http redirect URI to be rejected")
 	}
 }

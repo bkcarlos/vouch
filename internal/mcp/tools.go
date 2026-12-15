@@ -636,33 +636,37 @@ func (s *Server) registerTools() {
 			requiredRole: model.MCPRoleAdmin,
 			def: toolDef{
 				Name:        "create_app",
-				Description: "[角色: admin] 注册一个新的受保护业务应用到 Vouch。",
+				Description: "[角色: admin] 注册一个新的应用到 Vouch（支持直接配置 OIDC 回调地址与认证方式）。",
 				InputSchema: objSchema(map[string]any{
-					"code":              map[string]any{"type": "string", "description": "应用唯一标识，如 app1"},
-					"name":              map[string]any{"type": "string", "description": "应用展示名称"},
-					"match_host":        map[string]any{"type": "string", "description": "匹配域名，如 app1.yourdomain.com"},
-					"match_path_prefix": map[string]any{"type": "string", "description": "路径前缀，默认 /"},
-					"access_mode":       map[string]any{"type": "string", "enum": []string{"restricted", "authenticated", "public"}, "description": "访问模式，默认 restricted"},
-					"default_role":      map[string]any{"type": "string", "description": "默认透传角色，默认 user"},
-					"home_url":          map[string]any{"type": "string", "description": "门户入口 URL"},
-					"description":       map[string]any{"type": "string", "description": "应用描述"},
-					"show_in_portal":    map[string]any{"type": "boolean", "description": "是否在应用门户展示，默认 true"},
-					"enabled":           map[string]any{"type": "boolean", "description": "是否启用，默认 true"},
-				}, "code", "name", "match_host"),
+					"code":                       map[string]any{"type": "string", "description": "应用唯一标识（默认同时作为 OIDC client_id），如 grafana"},
+					"name":                       map[string]any{"type": "string", "description": "应用展示名称"},
+					"access_mode":                map[string]any{"type": "string", "enum": []string{"restricted", "authenticated", "public"}, "description": "访问模式，默认 restricted"},
+					"default_role":               map[string]any{"type": "string", "description": "默认应用角色（注入 app_role），默认 user"},
+					"home_url":                   map[string]any{"type": "string", "description": "门户入口 URL"},
+					"description":                map[string]any{"type": "string", "description": "应用描述"},
+					"show_in_portal":             map[string]any{"type": "boolean", "description": "是否在应用门户展示，默认 true"},
+					"enabled":                    map[string]any{"type": "boolean", "description": "是否启用，默认 true"},
+					"redirect_uris":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "OIDC 回调地址列表；提供后自动启用 OIDC 登录"},
+					"post_logout_redirect_uris":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "OIDC 登出回调地址列表（可选）"},
+					"token_endpoint_auth_method": map[string]any{"type": "string", "enum": []string{"client_secret_basic", "client_secret_post", "none"}, "description": "OIDC 认证方式，默认 client_secret_basic"},
+					"skip_consent":               map[string]any{"type": "boolean", "description": "是否跳过授权确认页（内部应用无感 SSO），默认 true"},
+				}, "code", "name"),
 				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false},
 			},
 			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
 				var in struct {
-					Code            string `json:"code"`
-					Name            string `json:"name"`
-					Description     string `json:"description"`
-					MatchHost       string `json:"match_host"`
-					MatchPathPrefix string `json:"match_path_prefix"`
-					AccessMode      string `json:"access_mode"`
-					DefaultRole     string `json:"default_role"`
-					HomeURL         string `json:"home_url"`
-					ShowInPortal    *bool  `json:"show_in_portal"`
-					Enabled         *bool  `json:"enabled"`
+					Code                    string   `json:"code"`
+					Name                    string   `json:"name"`
+					Description             string   `json:"description"`
+					AccessMode              string   `json:"access_mode"`
+					DefaultRole             string   `json:"default_role"`
+					HomeURL                 string   `json:"home_url"`
+					ShowInPortal            *bool    `json:"show_in_portal"`
+					Enabled                 *bool    `json:"enabled"`
+					RedirectURIs            []string `json:"redirect_uris"`
+					PostLogoutRedirectURIs  []string `json:"post_logout_redirect_uris"`
+					TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+					SkipConsent             *bool    `json:"skip_consent"`
 				}
 				if err := json.Unmarshal(raw, &in); err != nil {
 					return nil, err
@@ -675,18 +679,31 @@ func (s *Server) registerTools() {
 				if in.Enabled != nil {
 					enabled = *in.Enabled
 				}
+				var oidcIn *service.AppOIDCInput
+				if len(in.RedirectURIs) > 0 {
+					skipConsent := true
+					if in.SkipConsent != nil {
+						skipConsent = *in.SkipConsent
+					}
+					oidcIn = &service.AppOIDCInput{
+						Enabled:                 true,
+						RedirectURIs:            in.RedirectURIs,
+						PostLogoutRedirectURIs:  in.PostLogoutRedirectURIs,
+						TokenEndpointAuthMethod: in.TokenEndpointAuthMethod,
+						SkipConsent:             skipConsent,
+					}
+				}
 				return s.svc.AdminCreateApp(ctx, authCtx.User, service.AppInput{
-					Code:            in.Code,
-					Name:            in.Name,
-					Description:     in.Description,
-					MatchHost:       in.MatchHost,
-					MatchPathPrefix: in.MatchPathPrefix,
-					AccessMode:      in.AccessMode,
-					DefaultRole:     in.DefaultRole,
-					HomeURL:         in.HomeURL,
-					ShowInPortal:    showPortal,
-					Enabled:         enabled,
-					SortOrder:       100,
+					Code:         in.Code,
+					Name:         in.Name,
+					Description:  in.Description,
+					AccessMode:   in.AccessMode,
+					DefaultRole:  in.DefaultRole,
+					HomeURL:      in.HomeURL,
+					ShowInPortal: showPortal,
+					Enabled:      enabled,
+					SortOrder:    100,
+					OIDC:         oidcIn,
 				}, ip, auditUA(authCtx))
 			},
 		},
@@ -694,33 +711,35 @@ func (s *Server) registerTools() {
 			requiredRole: model.MCPRoleAdmin,
 			def: toolDef{
 				Name:        "update_app",
-				Description: "[角色: admin] 修改受保护应用的访问策略（如从 public/authenticated 收紧为 restricted）、启停状态或匹配规则。",
+				Description: "[角色: admin] 修改应用的访问策略（如从 public/authenticated 收紧为 restricted）、启停状态、门户链接或 OIDC 回调地址。",
 				InputSchema: objSchema(map[string]any{
-					"app_code":          map[string]any{"type": "string", "description": "目标应用 code 或 UUID"},
-					"name":              map[string]any{"type": "string"},
-					"description":       map[string]any{"type": "string"},
-					"match_host":        map[string]any{"type": "string"},
-					"match_path_prefix": map[string]any{"type": "string"},
-					"access_mode":       map[string]any{"type": "string", "enum": []string{"restricted", "authenticated", "public"}},
-					"default_role":      map[string]any{"type": "string"},
-					"home_url":          map[string]any{"type": "string"},
-					"show_in_portal":    map[string]any{"type": "boolean"},
-					"enabled":           map[string]any{"type": "boolean"},
+					"app_code":                  map[string]any{"type": "string", "description": "目标应用 code 或 UUID"},
+					"name":                      map[string]any{"type": "string"},
+					"description":               map[string]any{"type": "string"},
+					"access_mode":               map[string]any{"type": "string", "enum": []string{"restricted", "authenticated", "public"}},
+					"default_role":              map[string]any{"type": "string"},
+					"home_url":                  map[string]any{"type": "string"},
+					"show_in_portal":            map[string]any{"type": "boolean"},
+					"enabled":                   map[string]any{"type": "boolean"},
+					"redirect_uris":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"post_logout_redirect_uris": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"skip_consent":              map[string]any{"type": "boolean"},
 				}, "app_code"),
 				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
 			},
 			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
 				var in struct {
-					AppCode         string  `json:"app_code"`
-					Name            *string `json:"name"`
-					Description     *string `json:"description"`
-					MatchHost       *string `json:"match_host"`
-					MatchPathPrefix *string `json:"match_path_prefix"`
-					AccessMode      *string `json:"access_mode"`
-					DefaultRole     *string `json:"default_role"`
-					HomeURL         *string `json:"home_url"`
-					ShowInPortal    *bool   `json:"show_in_portal"`
-					Enabled         *bool   `json:"enabled"`
+					AppCode                string    `json:"app_code"`
+					Name                   *string   `json:"name"`
+					Description            *string   `json:"description"`
+					AccessMode             *string   `json:"access_mode"`
+					DefaultRole            *string   `json:"default_role"`
+					HomeURL                *string   `json:"home_url"`
+					ShowInPortal           *bool     `json:"show_in_portal"`
+					Enabled                *bool     `json:"enabled"`
+					RedirectURIs           *[]string `json:"redirect_uris"`
+					PostLogoutRedirectURIs *[]string `json:"post_logout_redirect_uris"`
+					SkipConsent            *bool     `json:"skip_consent"`
 				}
 				if err := json.Unmarshal(raw, &in); err != nil {
 					return nil, err
@@ -730,30 +749,22 @@ func (s *Server) registerTools() {
 					return nil, err
 				}
 				upd := service.AppInput{
-					Code:            existing.Code,
-					Name:            existing.Name,
-					Description:     existing.Description,
-					MatchHost:       existing.MatchHost,
-					MatchPathPrefix: existing.MatchPathPrefix,
-					AccessMode:      existing.AccessMode,
-					DefaultRole:     existing.DefaultRole,
-					HomeURL:         existing.HomeURL,
-					IconURL:         existing.IconURL,
-					ShowInPortal:    existing.ShowInPortal,
-					Enabled:         existing.Enabled,
-					SortOrder:       existing.SortOrder,
+					Code:         existing.Code,
+					Name:         existing.Name,
+					Description:  existing.Description,
+					AccessMode:   existing.AccessMode,
+					DefaultRole:  existing.DefaultRole,
+					HomeURL:      existing.HomeURL,
+					IconURL:      existing.IconURL,
+					ShowInPortal: existing.ShowInPortal,
+					Enabled:      existing.Enabled,
+					SortOrder:    existing.SortOrder,
 				}
 				if in.Name != nil {
 					upd.Name = *in.Name
 				}
 				if in.Description != nil {
 					upd.Description = *in.Description
-				}
-				if in.MatchHost != nil {
-					upd.MatchHost = *in.MatchHost
-				}
-				if in.MatchPathPrefix != nil {
-					upd.MatchPathPrefix = *in.MatchPathPrefix
 				}
 				if in.AccessMode != nil {
 					upd.AccessMode = *in.AccessMode
@@ -769,6 +780,32 @@ func (s *Server) registerTools() {
 				}
 				if in.Enabled != nil {
 					upd.Enabled = *in.Enabled
+				}
+				if in.RedirectURIs != nil || in.PostLogoutRedirectURIs != nil || in.SkipConsent != nil {
+					oidcUpd := &service.AppOIDCInput{Enabled: true, SkipConsent: true}
+					if existing.OIDC != nil {
+						oidcUpd.ClientID = existing.OIDC.ClientID
+						oidcUpd.RedirectURIs = existing.OIDC.RedirectURIs
+						oidcUpd.PostLogoutRedirectURIs = existing.OIDC.PostLogoutRedirectURIs
+						oidcUpd.AllowedScopes = existing.OIDC.AllowedScopes
+						oidcUpd.GrantTypes = existing.OIDC.GrantTypes
+						oidcUpd.TokenEndpointAuthMethod = existing.OIDC.TokenEndpointAuthMethod
+						oidcUpd.RequirePKCE = existing.OIDC.RequirePKCE
+						oidcUpd.SkipConsent = existing.OIDC.SkipConsent
+						oidcUpd.IDTokenTTLSeconds = existing.OIDC.IDTokenTTLSeconds
+						oidcUpd.AccessTokenTTLSeconds = existing.OIDC.AccessTokenTTLSeconds
+						oidcUpd.RefreshTokenTTLSeconds = existing.OIDC.RefreshTokenTTLSeconds
+					}
+					if in.RedirectURIs != nil {
+						oidcUpd.RedirectURIs = *in.RedirectURIs
+					}
+					if in.PostLogoutRedirectURIs != nil {
+						oidcUpd.PostLogoutRedirectURIs = *in.PostLogoutRedirectURIs
+					}
+					if in.SkipConsent != nil {
+						oidcUpd.SkipConsent = *in.SkipConsent
+					}
+					upd.OIDC = oidcUpd
 				}
 				return s.svc.AdminUpdateApp(ctx, authCtx.User, existing.ID, upd, ip, auditUA(authCtx))
 			},

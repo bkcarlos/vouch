@@ -172,35 +172,31 @@ type adminAppOIDCReq struct {
 }
 
 type adminAppReq struct {
-	Code            string           `json:"code"`
-	Name            string           `json:"name"`
-	Description     string           `json:"description"`
-	MatchHost       string           `json:"match_host"`
-	MatchPathPrefix string           `json:"match_path_prefix"`
-	AccessMode      string           `json:"access_mode"`
-	DefaultRole     string           `json:"default_role"`
-	HomeURL         string           `json:"home_url"`
-	IconURL         string           `json:"icon_url"`
-	ShowInPortal    bool             `json:"show_in_portal"`
-	Enabled         bool             `json:"enabled"`
-	SortOrder       int              `json:"sort_order"`
-	OIDC            *adminAppOIDCReq `json:"oidc"`
+	Code         string           `json:"code"`
+	Name         string           `json:"name"`
+	Description  string           `json:"description"`
+	AccessMode   string           `json:"access_mode"`
+	DefaultRole  string           `json:"default_role"`
+	HomeURL      string           `json:"home_url"`
+	IconURL      string           `json:"icon_url"`
+	ShowInPortal bool             `json:"show_in_portal"`
+	Enabled      bool             `json:"enabled"`
+	SortOrder    int              `json:"sort_order"`
+	OIDC         *adminAppOIDCReq `json:"oidc"`
 }
 
 func toServiceAppInput(req adminAppReq) service.AppInput {
 	in := service.AppInput{
-		Code:            req.Code,
-		Name:            req.Name,
-		Description:     req.Description,
-		MatchHost:       req.MatchHost,
-		MatchPathPrefix: req.MatchPathPrefix,
-		AccessMode:      req.AccessMode,
-		DefaultRole:     req.DefaultRole,
-		HomeURL:         req.HomeURL,
-		IconURL:         req.IconURL,
-		ShowInPortal:    req.ShowInPortal,
-		Enabled:         req.Enabled,
-		SortOrder:       req.SortOrder,
+		Code:         req.Code,
+		Name:         req.Name,
+		Description:  req.Description,
+		AccessMode:   req.AccessMode,
+		DefaultRole:  req.DefaultRole,
+		HomeURL:      req.HomeURL,
+		IconURL:      req.IconURL,
+		ShowInPortal: req.ShowInPortal,
+		Enabled:      req.Enabled,
+		SortOrder:    req.SortOrder,
 	}
 	if req.OIDC != nil {
 		in.OIDC = &service.AppOIDCInput{

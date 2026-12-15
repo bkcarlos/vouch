@@ -3,8 +3,6 @@ package security
 import (
 	"testing"
 	"time"
-
-	"vouch/internal/model"
 )
 
 func TestPasswordHashAndVerify(t *testing.T) {
@@ -81,49 +79,6 @@ func TestValidateRedirectURL(t *testing.T) {
 				t.Fatalf("ValidateRedirectURL(%q) = %q, want %q", tc.raw, got, tc.want)
 			}
 		})
-	}
-}
-
-func TestMatchApp(t *testing.T) {
-	apps := []model.App{
-		{Code: "wild", MatchHost: "*", MatchPathPrefix: "/", Enabled: true},
-		{Code: "root", MatchHost: "yourdomain.com", MatchPathPrefix: "/", Enabled: true},
-		{Code: "app1", MatchHost: "yourdomain.com", MatchPathPrefix: "/app1", Enabled: true},
-		{Code: "app1-admin", MatchHost: "yourdomain.com", MatchPathPrefix: "/app1/admin", Enabled: true},
-		{Code: "sub", MatchHost: "app2.yourdomain.com", MatchPathPrefix: "/", Enabled: true},
-		{Code: "disabled", MatchHost: "off.yourdomain.com", MatchPathPrefix: "/", Enabled: false},
-		{Code: "oidc-only", MatchHost: "", MatchPathPrefix: "/", Enabled: true},
-	}
-
-	cases := []struct {
-		host string
-		uri  string
-		want string
-	}{
-		{"app2.yourdomain.com:443", "/dashboard?x=1", "sub"},
-		{"yourdomain.com", "/app1", "app1"},
-		{"yourdomain.com", "/app1/items", "app1"},
-		{"yourdomain.com", "/app1/admin/settings", "app1-admin"},
-		// Ensure '/app10' does NOT match '/app1'
-		{"yourdomain.com", "/app10/test", "root"},
-		{"other.yourdomain.com", "/foo", "wild"},
-		{"off.yourdomain.com", "/", "wild"},
-	}
-
-	for _, tc := range cases {
-		got := MatchApp(apps, tc.host, tc.uri)
-		if got == nil || got.Code != tc.want {
-			gotCode := "<nil>"
-			if got != nil {
-				gotCode = got.Code
-			}
-			t.Fatalf("MatchApp(%q, %q) = %s, want %s", tc.host, tc.uri, gotCode, tc.want)
-		}
-	}
-
-	// Pure-OIDC app (empty MatchHost) must never match even an empty host header.
-	if got := MatchApp([]model.App{{Code: "oidc-only", MatchHost: "", MatchPathPrefix: "/", Enabled: true}}, "", "/"); got != nil {
-		t.Fatalf("pure OIDC app should not match Forward Auth, got %+v", got)
 	}
 }
 

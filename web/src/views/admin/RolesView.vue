@@ -64,7 +64,8 @@ const filteredApps = computed(() => {
     return (
       a.name.toLowerCase().includes(kw) ||
       a.code.toLowerCase().includes(kw) ||
-      a.match_host.toLowerCase().includes(kw)
+      (a.oidc?.client_id || '').toLowerCase().includes(kw) ||
+      (a.home_url || '').toLowerCase().includes(kw)
     )
   })
 })
@@ -484,7 +485,7 @@ const modeLabel: Record<string, string> = {
                     </span>
                   </div>
                   <div class="text-[11px] font-mono text-slate-400 truncate">
-                    {{ a.match_host }}{{ a.match_path_prefix }}
+                    {{ a.oidc ? `OIDC: ${a.oidc.client_id}` : (a.home_url || '内部权限应用') }}
                   </div>
                 </div>
               </label>

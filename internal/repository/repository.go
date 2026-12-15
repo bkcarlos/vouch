@@ -277,7 +277,7 @@ func (r *Repository) DeleteUser(ctx context.Context, id uuid.UUID) error {
 // ---------- Apps ----------
 
 const appSelectCols = `
-	a.id, a.code, a.name, a.description, a.match_host, a.match_path_prefix,
+	a.id, a.code, a.name, a.description,
 	a.access_mode, a.default_role, a.home_url, a.icon_url,
 	a.show_in_portal, a.enabled, a.sort_order, a.created_at, a.updated_at,
 	c.client_id, c.client_secret_prefix,
@@ -306,7 +306,7 @@ func scanApp(row pgx.Row) (*model.App, error) {
 		refreshTTL      *int
 	)
 	err := row.Scan(
-		&a.ID, &a.Code, &a.Name, &a.Description, &a.MatchHost, &a.MatchPathPrefix,
+		&a.ID, &a.Code, &a.Name, &a.Description,
 		&a.AccessMode, &a.DefaultRole, &a.HomeURL, &a.IconURL,
 		&a.ShowInPortal, &a.Enabled, &a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
 		&clientID, &secretPrefix,
@@ -398,12 +398,12 @@ func (r *Repository) GetAppByCode(ctx context.Context, code string) (*model.App,
 
 func (r *Repository) CreateApp(ctx context.Context, a *model.App) error {
 	query := `
-		INSERT INTO apps (code, name, description, match_host, match_path_prefix, access_mode, default_role,
+		INSERT INTO apps (code, name, description, access_mode, default_role,
 		                  home_url, icon_url, show_in_portal, enabled, sort_order)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING id, created_at, updated_at`
 	err := r.pool.QueryRow(ctx, query,
-		a.Code, a.Name, a.Description, a.MatchHost, a.MatchPathPrefix,
+		a.Code, a.Name, a.Description,
 		a.AccessMode, a.DefaultRole, a.HomeURL, a.IconURL,
 		a.ShowInPortal, a.Enabled, a.SortOrder,
 	).Scan(&a.ID, &a.CreatedAt, &a.UpdatedAt)
@@ -413,13 +413,13 @@ func (r *Repository) CreateApp(ctx context.Context, a *model.App) error {
 func (r *Repository) UpdateApp(ctx context.Context, a *model.App) error {
 	query := `
 		UPDATE apps
-		SET code = $2, name = $3, description = $4, match_host = $5, match_path_prefix = $6,
-		    access_mode = $7, default_role = $8, home_url = $9, icon_url = $10,
-		    show_in_portal = $11, enabled = $12, sort_order = $13, updated_at = NOW()
+		SET code = $2, name = $3, description = $4,
+		    access_mode = $5, default_role = $6, home_url = $7, icon_url = $8,
+		    show_in_portal = $9, enabled = $10, sort_order = $11, updated_at = NOW()
 		WHERE id = $1
 		RETURNING updated_at`
 	err := r.pool.QueryRow(ctx, query,
-		a.ID, a.Code, a.Name, a.Description, a.MatchHost, a.MatchPathPrefix,
+		a.ID, a.Code, a.Name, a.Description,
 		a.AccessMode, a.DefaultRole, a.HomeURL, a.IconURL,
 		a.ShowInPortal, a.Enabled, a.SortOrder,
 	).Scan(&a.UpdatedAt)

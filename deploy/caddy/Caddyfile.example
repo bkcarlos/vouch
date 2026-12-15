@@ -1,33 +1,6 @@
-# Vouch Caddyfile 示例（子域名模式）
-# 将 yourdomain.com 替换为你的实际主域
-
-(vouch_protect) {
-	request_header -X-User-Id
-	request_header -X-User-Name
-	request_header -X-User-Display-Name
-	request_header -X-User-Email
-	request_header -X-User-Role
-	request_header -X-Vouch-App
-
-	forward_auth 127.0.0.1:8080 {
-		uri /api/auth/verify?on_401=redirect&on_403=redirect
-		copy_headers X-User-Id X-User-Name X-User-Display-Name X-User-Email X-User-Role X-Vouch-App
-	}
-}
+# Vouch Caddyfile 示例（标准 OIDC Provider 反向代理）
+# 将 yourdomain.com 替换为你的实际域名
 
 auth.yourdomain.com {
-	@verify path /api/auth/verify
-	respond @verify 404
-
 	reverse_proxy 127.0.0.1:8080
-}
-
-app1.yourdomain.com {
-	import vouch_protect
-	reverse_proxy 127.0.0.1:3001
-}
-
-app2.yourdomain.com {
-	import vouch_protect
-	reverse_proxy 127.0.0.1:3002
 }

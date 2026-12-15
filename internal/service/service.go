@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -290,10 +290,31 @@ func (s *Service) collectEnabledAppHosts(ctx context.Context) []string {
 	if err != nil {
 		return nil
 	}
+	seen := make(map[string]struct{}, len(apps))
 	hosts := make([]string, 0, len(apps))
+	addURLHost := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if u, err := url.Parse(raw); err == nil {
+			if h := strings.ToLower(u.Hostname()); h != "" {
+				if _, ok := seen[h]; !ok {
+					seen[h] = struct{}{}
+					hosts = append(hosts, h)
+				}
+			}
+		}
+	}
 	for _, a := range apps {
-		if a.Enabled && a.MatchHost != "" && a.MatchHost != "*" {
-			hosts = append(hosts, a.MatchHost)
+		if !a.Enabled {
+			continue
+		}
+		addURLHost(a.HomeURL)
+		if a.OIDC != nil {
+			for _, ru := range a.OIDC.RedirectURIs {
+				addURLHost(ru)
+			}
 		}
 	}
 	return hosts
@@ -384,87 +405,7 @@ func (s *Service) RevokeOwnSession(ctx context.Context, swu *model.SessionWithUs
 	return nil
 }
 
-// ---------- Forward Auth Verification ----------
-
-type VerifyResult struct {
-	StatusCode int
-	Reason     string
-	AppCode    string
-	User       *model.User
-	Role       string
-}
-
-func (s *Service) VerifyForwardAuth(ctx context.Context, rawToken, host, uri string) (*VerifyResult, error) {
-	apps, err := s.getCachedApps(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	matchedApp := security.MatchApp(apps, host, uri)
-	swu, unauthReason, err := s.AuthenticateSession(ctx, rawToken)
-	if err != nil {
-		return nil, err
-	}
-
-	// If target app is explicitly public, allow anonymous access; inject identity if logged in.
-	if matchedApp != nil && matchedApp.AccessMode == model.AccessModePublic {
-		if swu == nil {
-			return &VerifyResult{
-				StatusCode: http.StatusOK,
-				AppCode:    matchedApp.Code,
-			}, nil
-		}
-		role, err := s.resolveUserRoleForApp(ctx, &swu.User, matchedApp)
-		if err != nil {
-			return nil, err
-		}
-		if role == "" {
-			role = matchedApp.DefaultRole
-		}
-		return &VerifyResult{
-			StatusCode: http.StatusOK,
-			AppCode:    matchedApp.Code,
-			User:       &swu.User,
-			Role:       role,
-		}, nil
-	}
-
-	// Non-public requests require a valid active session.
-	if swu == nil {
-		return &VerifyResult{
-			StatusCode: http.StatusUnauthorized,
-			Reason:     unauthReason,
-		}, nil
-	}
-
-	// Fail-closed when no registered enabled app matches the target host/path.
-	if matchedApp == nil {
-		return &VerifyResult{
-			StatusCode: http.StatusForbidden,
-			Reason:     "app_not_registered",
-			AppCode:    "unknown",
-		}, nil
-	}
-
-	role, err := s.resolveUserRoleForApp(ctx, &swu.User, matchedApp)
-	if err != nil {
-		return nil, err
-	}
-	if role == "" {
-		return &VerifyResult{
-			StatusCode: http.StatusForbidden,
-			Reason:     "no_app_permission",
-			AppCode:    matchedApp.Code,
-		}, nil
-	}
-
-	return &VerifyResult{
-		StatusCode: http.StatusOK,
-		AppCode:    matchedApp.Code,
-		User:       &swu.User,
-		Role:       role,
-	}, nil
-}
+// ---------- App Role Resolution ----------
 
 func (s *Service) resolveUserRoleForApp(ctx context.Context, user *model.User, app *model.App) (string, error) {
 	// 1. Direct per-user app grant takes highest precedence (explicit override).
@@ -723,27 +664,23 @@ type AppOIDCInput struct {
 }
 
 type AppInput struct {
-	Code            string
-	Name            string
-	Description     string
-	MatchHost       string
-	MatchPathPrefix string
-	AccessMode      string
-	DefaultRole     string
-	HomeURL         string
-	IconURL         string
-	ShowInPortal    bool
-	Enabled         bool
-	SortOrder       int
-	OIDC            *AppOIDCInput
+	Code         string
+	Name         string
+	Description  string
+	AccessMode   string
+	DefaultRole  string
+	HomeURL      string
+	IconURL      string
+	ShowInPortal bool
+	Enabled      bool
+	SortOrder    int
+	OIDC         *AppOIDCInput
 }
 
-func normalizeAppInput(in *AppInput, keepExistingOIDC bool) error {
+func normalizeAppInput(in *AppInput) error {
 	in.Code = strings.TrimSpace(in.Code)
 	in.Name = strings.TrimSpace(in.Name)
 	in.Description = strings.TrimSpace(in.Description)
-	in.MatchHost = strings.ToLower(strings.TrimSpace(in.MatchHost))
-	in.MatchPathPrefix = strings.TrimSpace(in.MatchPathPrefix)
 	in.DefaultRole = strings.TrimSpace(in.DefaultRole)
 	in.HomeURL = strings.TrimSpace(in.HomeURL)
 	in.IconURL = strings.TrimSpace(in.IconURL)
@@ -753,20 +690,6 @@ func normalizeAppInput(in *AppInput, keepExistingOIDC bool) error {
 	}
 	if in.Name == "" {
 		return validationErr("应用名称不能为空")
-	}
-
-	oidcEnabled := (in.OIDC != nil && in.OIDC.Enabled) || (in.OIDC == nil && keepExistingOIDC)
-	if in.MatchHost == "" && !oidcEnabled {
-		return validationErr("请至少配置一种接入方式：填写 Forward Auth 匹配域名，或启用 OIDC 单点登录")
-	}
-	if in.MatchPathPrefix == "" {
-		in.MatchPathPrefix = "/"
-	}
-	if !strings.HasPrefix(in.MatchPathPrefix, "/") {
-		return validationErr("路径前缀必须以 / 开头")
-	}
-	if in.MatchPathPrefix != "/" {
-		in.MatchPathPrefix = strings.TrimRight(in.MatchPathPrefix, "/")
 	}
 	if in.AccessMode == "" {
 		in.AccessMode = model.AccessModeRestricted
@@ -790,22 +713,20 @@ func (s *Service) AdminListApps(ctx context.Context) ([]model.App, error) {
 }
 
 func (s *Service) AdminCreateApp(ctx context.Context, actor *model.User, in AppInput, ip, ua string) (*model.App, error) {
-	if err := normalizeAppInput(&in, false); err != nil {
+	if err := normalizeAppInput(&in); err != nil {
 		return nil, err
 	}
 	a := &model.App{
-		Code:            in.Code,
-		Name:            in.Name,
-		Description:     in.Description,
-		MatchHost:       in.MatchHost,
-		MatchPathPrefix: in.MatchPathPrefix,
-		AccessMode:      in.AccessMode,
-		DefaultRole:     in.DefaultRole,
-		HomeURL:         in.HomeURL,
-		IconURL:         in.IconURL,
-		ShowInPortal:    in.ShowInPortal,
-		Enabled:         in.Enabled,
-		SortOrder:       in.SortOrder,
+		Code:         in.Code,
+		Name:         in.Name,
+		Description:  in.Description,
+		AccessMode:   in.AccessMode,
+		DefaultRole:  in.DefaultRole,
+		HomeURL:      in.HomeURL,
+		IconURL:      in.IconURL,
+		ShowInPortal: in.ShowInPortal,
+		Enabled:      in.Enabled,
+		SortOrder:    in.SortOrder,
 	}
 	if err := s.repo.CreateApp(ctx, a); err != nil {
 		return nil, err
@@ -829,10 +750,8 @@ func (s *Service) AdminCreateApp(ctx context.Context, actor *model.User, in AppI
 	s.invalidateAppCache()
 	actorID, actorName := actorInfo(actor)
 	s.recordAudit(ctx, actorID, actorName, "app.create", "app", a.ID.String(), ip, ua, map[string]any{
-		"code":              a.Code,
-		"match_host":        a.MatchHost,
-		"match_path_prefix": a.MatchPathPrefix,
-		"oidc_enabled":      a.OIDC != nil,
+		"code":         a.Code,
+		"oidc_enabled": a.OIDC != nil,
 	})
 	return a, nil
 }
@@ -850,14 +769,12 @@ func (s *Service) AdminUpdateApp(ctx context.Context, actor *model.User, id uuid
 	if err != nil {
 		return nil, err
 	}
-	if err := normalizeAppInput(&in, existing.OIDC != nil); err != nil {
+	if err := normalizeAppInput(&in); err != nil {
 		return nil, err
 	}
 	existing.Code = in.Code
 	existing.Name = in.Name
 	existing.Description = in.Description
-	existing.MatchHost = in.MatchHost
-	existing.MatchPathPrefix = in.MatchPathPrefix
 	existing.AccessMode = in.AccessMode
 	existing.DefaultRole = in.DefaultRole
 	existing.HomeURL = in.HomeURL

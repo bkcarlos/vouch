@@ -1,6 +1,6 @@
 # OpenID Connect (OIDC) Provider 接入指南
 
-Vouch 内置标准 **OpenID Connect 1.0 Provider (IdP)** 能力，除网关 Forward Auth 外，可直接为支持 OIDC 的第三方应用（如 Grafana、GitLab、Gitea、OpenWebUI、ArgoCD、Outline、MinIO、自研应用等）提供统一单点登录与权限角色注入，同时完全兼容既有的 MCP OAuth 2.1 接入。
+Vouch 是标准 **OpenID Connect 1.0 Provider (IdP)**，可直接为任意支持 OIDC 的应用（如 Grafana、GitLab、Gitea、OpenWebUI、ArgoCD、Outline、MinIO、自研应用等）提供统一单点登录与角色权限注入，同时内置兼容 MCP OAuth 2.1 的管理工具端点。
 
 ---
 
@@ -43,15 +43,11 @@ Vouch 内置标准 **OpenID Connect 1.0 Provider (IdP)** 能力，除网关 Forw
 
 ## 4. 与 Vouch 应用、门户与权限体系统一融合
 
-在 Vouch 中，**「应用配置」(`/admin/apps`)** 统一管理所有业务系统，不再区分两套应用模型。创建或编辑任意应用时，可按需开启一种或同时开启两种接入方式：
+在 Vouch 中，**「应用配置」(`/admin/apps`)** 统一管理所有业务应用的 OIDC 接入、访问策略与门户展示：
 
-- **Forward Auth（网关正向鉴权）**：配置 `match_host` + `match_path_prefix`，由 Caddy / Nginx 拦截请求并透传可信 `X-User-*` 头。
-- **OIDC（标准 OpenID Connect SSO）**：勾选启用 OIDC 登录，配置 `redirect_uris`、认证方式与 Scopes，纯 OIDC 应用无需填写 `match_host`。
-
-两者**完全共用同一套基础信息与权限体系**：
-- 共用 `access_mode`（`restricted` / `authenticated` / `public`）、`default_role`、角色继承（`user_roles -> role_app_grants`）与用户直授（`user_app_grants`）。
-- 共用应用门户（`/portal`）展示与入口跳转（`home_url`）。
-- 启用 OIDC 后，无权访问该应用的用户在授权及 Refresh Token 续期时会被拒绝；授权通过后，ID Token、Access Token 与 `/oauth/userinfo` 自动注入 `app_code` 与用户在该应用内的实际角色 `app_role`。
+- 统一使用 `access_mode`（`restricted` / `authenticated` / `public`）、`default_role`、角色继承（`user_roles -> role_app_grants`）与用户直授（`user_app_grants`）控制访问权限。
+- 统一在应用门户（`/portal`）展示用户有权访问的应用入口（`home_url`）。
+- 无权访问该应用的用户在授权及 Refresh Token 续期时会被拒绝；授权通过后，ID Token、Access Token 与 `/oauth/userinfo` 自动注入 `app_code` 与用户在该应用内的实际角色 `app_role`。
 - **跳过授权确认页（`skip_consent`）**：对内部可信应用（如 Grafana、GitLab）建议开启，已登录用户访问 `/oauth/authorize` 时服务端直接 302 回调应用，实现无感 SSO。
 
 ---

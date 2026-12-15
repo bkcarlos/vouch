@@ -118,8 +118,6 @@ type App struct {
 	Code             string         `json:"code"`
 	Name             string         `json:"name"`
 	Description      string         `json:"description"`
-	MatchHost        string         `json:"match_host"`
-	MatchPathPrefix  string         `json:"match_path_prefix"`
 	AccessMode       string         `json:"access_mode"`
 	DefaultRole      string         `json:"default_role"`
 	HomeURL          string         `json:"home_url"`

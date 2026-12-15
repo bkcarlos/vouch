@@ -72,8 +72,6 @@ func NewRouter(h *handler.Handler, webFS fs.FS, logger *slog.Logger, mcpHandler 
 	// API routes
 	r.Route("/api", func(r chi.Router) {
 		r.Use(adaptMiddleware(gpmiddleware.BodyLimit(1 << 20)))
-		// Forward Auth endpoint (called internally by Caddy / Nginx)
-		r.Get("/auth/verify", h.Verify)
 
 		// Public auth routes
 		r.With(h.RequireSameOrigin).Post("/auth/login", h.Login)
@@ -246,9 +244,9 @@ func requestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 				status = http.StatusOK
 			}
 
-			// Keep verify/health logs at debug level to avoid log floods on high-traffic gateways.
+			// Keep health logs at debug level to avoid log noise.
 			level := slog.LevelInfo
-			if r.URL.Path == "/api/auth/verify" || r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+			if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 				level = slog.LevelDebug
 			}
 			logger.Log(r.Context(), level, "http request",

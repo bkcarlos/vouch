@@ -71,16 +71,6 @@ func TestRouterHealthAndEmbeddedSPA(t *testing.T) {
 		}
 	})
 
-	t.Run("verify rejects untrusted remote IP", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/auth/verify", nil)
-		req.RemoteAddr = "203.0.113.10:54321"
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-		if rr.Code != http.StatusForbidden {
-			t.Fatalf("GET /api/auth/verify from untrusted IP = %d, want 403", rr.Code)
-		}
-	})
-
 	t.Run("login rejects cross-origin CSRF request", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{}`))
 		req.Host = "auth.yourdomain.com"

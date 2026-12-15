@@ -102,8 +102,6 @@ export interface AppItem {
   code: string
   name: string
   description: string
-  match_host: string
-  match_path_prefix: string
   access_mode: 'restricted' | 'authenticated' | 'public'
   default_role: string
   home_url: string
@@ -121,8 +119,6 @@ export interface AppPayload {
   code: string
   name: string
   description: string
-  match_host: string
-  match_path_prefix: string
   access_mode: 'restricted' | 'authenticated' | 'public'
   default_role: string
   home_url: string
@@ -432,7 +428,7 @@ export const api = {
     return request<void>(`/api/admin/roles/${id}`, { method: 'DELETE' })
   },
 
-  // Admin: Apps (Forward Auth + OIDC unified)
+  // Admin: Apps (OIDC)
   adminListApps() {
     return request<{ data: AppItem[] }>('/api/admin/apps')
   },

@@ -3,6 +3,12 @@ module vouch
 go 1.25.0
 
 require (
+	github.com/bkcarlos/goparts/apperror v0.1.0
+	github.com/bkcarlos/goparts/cache v0.1.0
+	github.com/bkcarlos/goparts/config v0.1.0
+	github.com/bkcarlos/goparts/lifecycle v0.1.0
+	github.com/bkcarlos/goparts/logger v0.1.0
+	github.com/bkcarlos/goparts/middleware v0.1.0
 	github.com/go-chi/chi/v5 v5.2.1
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.7.2
@@ -17,6 +23,7 @@ require (
 	github.com/mfridman/interpolate v0.0.2 // indirect
 	github.com/sethvargo/go-retry v0.3.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
+	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/sync v0.12.0 // indirect
 	golang.org/x/sys v0.31.0 // indirect
 	golang.org/x/text v0.23.0 // indirect

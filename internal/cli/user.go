@@ -7,11 +7,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
 	"text/tabwriter"
+
+	gplogger "github.com/bkcarlos/goparts/logger"
+	"github.com/google/uuid"
 
 	"vouch/internal/config"
 	"vouch/internal/database"
@@ -19,7 +21,6 @@ import (
 	"vouch/internal/repository"
 	"vouch/internal/security"
 	"vouch/internal/service"
-	"github.com/google/uuid"
 )
 
 const cliUserAgent = "vouch-cli"
@@ -47,7 +48,10 @@ func RunUserCommand(ctx context.Context, args []string) error {
 		return fmt.Errorf("加载配置失败: %w（可通过 --env 指定配置文件，或设置 VOUCH_DATABASE_URL）", err)
 	}
 
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logger, err := gplogger.New(gplogger.Config{Format: "text", Writer: io.Discard})
+	if err != nil {
+		return fmt.Errorf("初始化日志器失败: %w", err)
+	}
 	pool, err := database.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("连接 PostgreSQL 失败: %w", err)

@@ -113,6 +113,9 @@ func MatchApp(apps []model.App, rawHost, rawURI string) *model.App {
 		}
 
 		ruleHost := NormalizeHost(app.MatchHost)
+		if ruleHost == "" {
+			continue
+		}
 		exactHost := false
 		if ruleHost == "*" {
 			exactHost = false

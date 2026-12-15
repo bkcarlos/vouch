@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bkcarlos/goparts/apperror"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
@@ -27,17 +27,55 @@ type ctxKey int
 const ctxSessionKey ctxKey = 1
 
 type Handler struct {
-	cfg    *config.Config
-	svc    *service.Service
-	logger *slog.Logger
+	cfg         *config.Config
+	svc         *service.Service
+	logger      *slog.Logger
+	errRegistry *apperror.Registry
+	errReporter *apperror.Reporter
 }
 
 func New(cfg *config.Config, svc *service.Service, logger *slog.Logger) *Handler {
+	reporter, _ := apperror.NewReporter(apperror.ReporterConfig{
+		IncludeDetail: true,
+		Sink: apperror.SinkFunc(func(ctx context.Context, record apperror.Record) error {
+			if logger != nil {
+				logger.ErrorContext(ctx, "internal handler error",
+					"code", record.Code,
+					"message", record.Message,
+					"detail", record.Detail,
+					"fields", record.Fields,
+				)
+			}
+			return nil
+		}),
+	})
 	return &Handler{
-		cfg:    cfg,
-		svc:    svc,
-		logger: logger,
+		cfg:         cfg,
+		svc:         svc,
+		logger:      logger,
+		errRegistry: newErrorRegistry(),
+		errReporter: reporter,
 	}
+}
+
+func newErrorRegistry() *apperror.Registry {
+	reg := apperror.NewRegistry()
+	defs := []apperror.Definition{
+		{Code: service.ErrInvalidCredentials.Code(), Message: service.ErrInvalidCredentials.Message(), Mapping: apperror.Mapping{HTTP: http.StatusUnauthorized}},
+		{Code: service.ErrUserDisabled.Code(), Message: service.ErrUserDisabled.Message(), Mapping: apperror.Mapping{HTTP: http.StatusForbidden}},
+		{Code: service.ErrRateLimited.Code(), Message: service.ErrRateLimited.Message(), Mapping: apperror.Mapping{HTTP: http.StatusTooManyRequests}},
+		{Code: service.ErrValidation.Code(), Message: service.ErrValidation.Message(), Mapping: apperror.Mapping{HTTP: http.StatusBadRequest}},
+		{Code: service.ErrForbiddenAction.Code(), Message: service.ErrForbiddenAction.Message(), Mapping: apperror.Mapping{HTTP: http.StatusForbidden}},
+		{Code: service.ErrNoMCPPermission.Code(), Message: service.ErrNoMCPPermission.Message(), Mapping: apperror.Mapping{HTTP: http.StatusForbidden}},
+		{Code: service.ErrNoAppPermission.Code(), Message: service.ErrNoAppPermission.Message(), Mapping: apperror.Mapping{HTTP: http.StatusForbidden}},
+		{Code: service.ErrInvalidMCPToken.Code(), Message: service.ErrInvalidMCPToken.Message(), Mapping: apperror.Mapping{HTTP: http.StatusUnauthorized}},
+		{Code: repository.ErrNotFound.Code(), Message: repository.ErrNotFound.Message(), Mapping: apperror.Mapping{HTTP: http.StatusNotFound}},
+		{Code: repository.ErrConflict.Code(), Message: repository.ErrConflict.Message(), Mapping: apperror.Mapping{HTTP: http.StatusConflict}},
+	}
+	for _, d := range defs {
+		_ = reg.Register(d)
+	}
+	return reg
 }
 
 type apiErrorBody struct {
@@ -82,31 +120,18 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 }
 
 func (h *Handler) handleServiceErr(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, service.ErrInvalidCredentials):
-		writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "用户名或密码错误")
-	case errors.Is(err, service.ErrUserDisabled):
-		writeError(w, http.StatusForbidden, "USER_DISABLED", "账号已被禁用")
-	case errors.Is(err, service.ErrRateLimited):
-		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "登录尝试过于频繁，请稍后再试")
-	case errors.Is(err, service.ErrValidation):
-		msg := strings.TrimPrefix(err.Error(), service.ErrValidation.Error()+": ")
-		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", msg)
-	case errors.Is(err, service.ErrForbiddenAction):
-		msg := strings.TrimPrefix(err.Error(), service.ErrForbiddenAction.Error()+": ")
-		writeError(w, http.StatusForbidden, "FORBIDDEN", msg)
-	case errors.Is(err, service.ErrNoMCPPermission):
-		writeError(w, http.StatusForbidden, "NO_MCP_PERMISSION", "当前账号未获得 vouch-mcp 调用权限")
-	case errors.Is(err, service.ErrInvalidMCPToken):
-		writeError(w, http.StatusUnauthorized, "INVALID_MCP_TOKEN", "MCP Token 无效或已过期")
-	case errors.Is(err, repository.ErrNotFound):
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "资源不存在")
-	case errors.Is(err, repository.ErrConflict):
-		writeError(w, http.StatusConflict, "CONFLICT", "数据已存在（唯一标识或规则冲突）")
-	default:
-		h.logger.Error("internal handler error", "err", err)
-		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "服务器内部错误")
+	if rec := apperror.Describe(err); rec != nil && h.errRegistry != nil {
+		if _, registered := h.errRegistry.Lookup(rec.Code); registered {
+			writeError(w, h.errRegistry.HTTPStatus(err), rec.Code, rec.Message)
+			return
+		}
 	}
+	if h.errReporter != nil {
+		_ = h.errReporter.Capture(context.Background(), err, nil)
+	} else if h.logger != nil {
+		h.logger.Error("internal handler error", "err", err)
+	}
+	writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "服务器内部错误")
 }
 
 func decodeJSON(r *http.Request, dst any) error {

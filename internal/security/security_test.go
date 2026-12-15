@@ -92,6 +92,7 @@ func TestMatchApp(t *testing.T) {
 		{Code: "app1-admin", MatchHost: "yourdomain.com", MatchPathPrefix: "/app1/admin", Enabled: true},
 		{Code: "sub", MatchHost: "app2.yourdomain.com", MatchPathPrefix: "/", Enabled: true},
 		{Code: "disabled", MatchHost: "off.yourdomain.com", MatchPathPrefix: "/", Enabled: false},
+		{Code: "oidc-only", MatchHost: "", MatchPathPrefix: "/", Enabled: true},
 	}
 
 	cases := []struct {
@@ -118,6 +119,11 @@ func TestMatchApp(t *testing.T) {
 			}
 			t.Fatalf("MatchApp(%q, %q) = %s, want %s", tc.host, tc.uri, gotCode, tc.want)
 		}
+	}
+
+	// Pure-OIDC app (empty MatchHost) must never match even an empty host header.
+	if got := MatchApp([]model.App{{Code: "oidc-only", MatchHost: "", MatchPathPrefix: "/", Enabled: true}}, "", "/"); got != nil {
+		t.Fatalf("pure OIDC app should not match Forward Auth, got %+v", got)
 	}
 }
 

@@ -6,9 +6,10 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
+
+	gpconfig "github.com/bkcarlos/goparts/config"
 )
 
 type Config struct {
@@ -29,6 +30,37 @@ type Config struct {
 	SuperAdminRole         string
 	LogLevel               string
 	MCPReadOnly            bool
+	OIDCSigningKeyPEM      string
+	OIDCSigningKeyFile     string
+}
+
+// rawConfig defines the declarative env/default/validation schema loaded by goparts/config.
+type rawConfig struct {
+	ListenAddr             string        `env:"LISTEN_ADDR" default:"127.0.0.1:8080"`
+	DatabaseURL            string        `env:"DATABASE_URL" required:"true"`
+	PublicURL              string        `env:"PUBLIC_URL" default:"http://localhost:8080" url:"true"`
+	CookieName             string        `env:"COOKIE_NAME" default:"vouch_session"`
+	CookieDomain           string        `env:"COOKIE_DOMAIN"`
+	CookieSecure           bool          `env:"COOKIE_SECURE" default:"true"`
+	SessionTTL             time.Duration `env:"SESSION_TTL" default:"168h"`
+	SessionSliding         bool          `env:"SESSION_SLIDING" default:"true"`
+	AllowedRedirectDomains []string      `env:"ALLOWED_REDIRECT_DOMAINS"`
+	TrustedProxies         []string      `env:"TRUSTED_PROXIES" default:"127.0.0.1/32,::1/128"`
+	AutoMigrate            bool          `env:"AUTO_MIGRATE" default:"true"`
+	InitAdminUser          string        `env:"INIT_ADMIN_USER" default:"admin"`
+	InitAdminPassword      string        `env:"INIT_ADMIN_PASSWORD"`
+	SuperAdminRole         string        `env:"SUPER_ADMIN_ROLE" default:"admin"`
+	LogLevel               string        `env:"LOG_LEVEL" default:"info"`
+	MCPReadOnly            bool          `env:"MCP_READONLY" default:"false"`
+	OIDCSigningKeyPEM      string        `env:"OIDC_SIGNING_KEY_PEM"`
+	OIDCSigningKeyFile     string        `env:"OIDC_SIGNING_KEY_FILE"`
+}
+
+func (r *rawConfig) Validate() error {
+	if r.SessionTTL <= 0 {
+		return fmt.Errorf("VOUCH_SESSION_TTL must be positive, got %v", r.SessionTTL)
+	}
+	return nil
 }
 
 // Load reads configuration from environment variables (and optional .env / /etc/vouch/vouch.env).
@@ -38,46 +70,55 @@ func Load() (*Config, error) {
 
 // LoadWithEnvFile loads configuration, preferring an explicit envFile if provided.
 func LoadWithEnvFile(envFile string) (*Config, error) {
+	fileEnv := make(map[string]string)
 	if strings.TrimSpace(envFile) != "" {
-		if err := loadDotEnvStrict(envFile); err != nil {
+		if err := parseDotEnvFile(envFile, fileEnv); err != nil {
 			return nil, fmt.Errorf("load env file %q: %w", envFile, err)
 		}
 	} else {
-		loadDotEnv(".env")
-		if strings.TrimSpace(os.Getenv("VOUCH_DATABASE_URL")) == "" {
-			loadDotEnv("/etc/vouch/vouch.env")
+		_ = parseDotEnvFile(".env", fileEnv)
+		if !hasNonBlankEnv("VOUCH_DATABASE_URL", fileEnv) {
+			_ = parseDotEnvFile("/etc/vouch/vouch.env", fileEnv)
 		}
 	}
 
-	cfg := &Config{
-		ListenAddr:        getEnv("VOUCH_LISTEN_ADDR", "127.0.0.1:8080"),
-		DatabaseURL:       strings.TrimSpace(os.Getenv("VOUCH_DATABASE_URL")),
-		PublicURL:         strings.TrimRight(strings.TrimSpace(getEnv("VOUCH_PUBLIC_URL", "http://localhost:8080")), "/"),
-		CookieName:        getEnv("VOUCH_COOKIE_NAME", "vouch_session"),
-		CookieDomain:      strings.TrimSpace(os.Getenv("VOUCH_COOKIE_DOMAIN")),
-		CookieSecure:      getEnvBool("VOUCH_COOKIE_SECURE", true),
-		SessionTTL:        getEnvDuration("VOUCH_SESSION_TTL", 168*time.Hour),
-		SessionSliding:    getEnvBool("VOUCH_SESSION_SLIDING", true),
-		AutoMigrate:       getEnvBool("VOUCH_AUTO_MIGRATE", true),
-		InitAdminUser:     getEnv("VOUCH_INIT_ADMIN_USER", "admin"),
-		InitAdminPassword: os.Getenv("VOUCH_INIT_ADMIN_PASSWORD"),
-		SuperAdminRole:    getEnv("VOUCH_SUPER_ADMIN_ROLE", "admin"),
-		LogLevel:          strings.ToLower(getEnv("VOUCH_LOG_LEVEL", "info")),
-		MCPReadOnly:       getEnvBool("VOUCH_MCP_READONLY", false),
+	raw, err := gpconfig.Load[rawConfig](gpconfig.Options{
+		EnvPrefix: "VOUCH_",
+		LookupEnv: func(key string) (string, bool) {
+			return lookupEnvWithFallback(key, fileEnv)
+		},
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	if cfg.DatabaseURL == "" {
-		return nil, fmt.Errorf("VOUCH_DATABASE_URL is required")
-	}
-
-	parsedURL, err := url.Parse(cfg.PublicURL)
+	publicURL := strings.TrimRight(strings.TrimSpace(raw.PublicURL), "/")
+	parsedURL, err := url.Parse(publicURL)
 	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
-		return nil, fmt.Errorf("invalid VOUCH_PUBLIC_URL: %q", cfg.PublicURL)
+		return nil, fmt.Errorf("invalid VOUCH_PUBLIC_URL: %q", raw.PublicURL)
 	}
-	cfg.PublicHost = strings.ToLower(parsedURL.Hostname())
 
-	rawDomains := os.Getenv("VOUCH_ALLOWED_REDIRECT_DOMAINS")
-	for _, d := range strings.Split(rawDomains, ",") {
+	cfg := &Config{
+		ListenAddr:        raw.ListenAddr,
+		DatabaseURL:       strings.TrimSpace(raw.DatabaseURL),
+		PublicURL:         publicURL,
+		PublicHost:        strings.ToLower(parsedURL.Hostname()),
+		CookieName:        raw.CookieName,
+		CookieDomain:      strings.TrimSpace(raw.CookieDomain),
+		CookieSecure:      raw.CookieSecure,
+		SessionTTL:        raw.SessionTTL,
+		SessionSliding:    raw.SessionSliding,
+		AutoMigrate:       raw.AutoMigrate,
+		InitAdminUser:     raw.InitAdminUser,
+		InitAdminPassword: raw.InitAdminPassword,
+		SuperAdminRole:    raw.SuperAdminRole,
+		LogLevel:          strings.ToLower(strings.TrimSpace(raw.LogLevel)),
+		MCPReadOnly:       raw.MCPReadOnly,
+		OIDCSigningKeyPEM: strings.ReplaceAll(strings.TrimSpace(raw.OIDCSigningKeyPEM), `\n`, "\n"),
+		OIDCSigningKeyFile: strings.TrimSpace(raw.OIDCSigningKeyFile),
+	}
+
+	for _, d := range raw.AllowedRedirectDomains {
 		d = strings.ToLower(strings.TrimSpace(d))
 		if d != "" {
 			cfg.AllowedRedirectDomains = append(cfg.AllowedRedirectDomains, d)
@@ -90,8 +131,7 @@ func LoadWithEnvFile(envFile string) (*Config, error) {
 		cfg.AllowedRedirectDomains = append(cfg.AllowedRedirectDomains, cfg.PublicHost)
 	}
 
-	rawProxies := getEnv("VOUCH_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
-	for _, p := range strings.Split(rawProxies, ",") {
+	for _, p := range raw.TrustedProxies {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
@@ -132,43 +172,31 @@ func (c *Config) IsTrustedProxy(ipStr string) bool {
 	return false
 }
 
-func getEnv(key, fallback string) string {
+func hasNonBlankEnv(key string, fileEnv map[string]string) bool {
+	_, ok := lookupEnvWithFallback(key, fileEnv)
+	return ok
+}
+
+// lookupEnvWithFallback checks process env first, then .env values, treating blank values as unset
+// so .env fallbacks and goparts/config default tags remain effective for empty env placeholders.
+func lookupEnvWithFallback(key string, fileEnv map[string]string) (string, bool) {
 	if v, ok := os.LookupEnv(key); ok && strings.TrimSpace(v) != "" {
-		return v
+		if key == "VOUCH_INIT_ADMIN_PASSWORD" {
+			return v, true
+		}
+		return strings.TrimSpace(v), true
 	}
-	return fallback
+	if v, ok := fileEnv[key]; ok && strings.TrimSpace(v) != "" {
+		if key == "VOUCH_INIT_ADMIN_PASSWORD" {
+			return v, true
+		}
+		return strings.TrimSpace(v), true
+	}
+	return "", false
 }
 
-func getEnvBool(key string, fallback bool) bool {
-	v, ok := os.LookupEnv(key)
-	if !ok || strings.TrimSpace(v) == "" {
-		return fallback
-	}
-	b, err := strconv.ParseBool(strings.TrimSpace(v))
-	if err != nil {
-		return fallback
-	}
-	return b
-}
-
-func getEnvDuration(key string, fallback time.Duration) time.Duration {
-	v, ok := os.LookupEnv(key)
-	if !ok || strings.TrimSpace(v) == "" {
-		return fallback
-	}
-	d, err := time.ParseDuration(strings.TrimSpace(v))
-	if err != nil || d <= 0 {
-		return fallback
-	}
-	return d
-}
-
-// loadDotEnv parses a minimal KEY=VALUE file without overwriting already-set env vars.
-func loadDotEnv(path string) {
-	_ = loadDotEnvStrict(path)
-}
-
-func loadDotEnvStrict(path string) error {
+// parseDotEnvFile parses a minimal KEY=VALUE file into dst without overwriting existing entries.
+func parseDotEnvFile(path string, dst map[string]string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -191,8 +219,8 @@ func loadDotEnvStrict(path string) error {
 		if k == "" {
 			continue
 		}
-		if _, exists := os.LookupEnv(k); !exists {
-			_ = os.Setenv(k, v)
+		if _, exists := dst[k]; !exists {
+			dst[k] = v
 		}
 	}
 	return scanner.Err()

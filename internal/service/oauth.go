@@ -59,10 +59,10 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, in OAuthRegisterInput
 
 	authMethod := strings.TrimSpace(in.TokenEndpointAuthMethod)
 	if authMethod == "" {
-		authMethod = "none"
+		authMethod = model.OAuthAuthMethodNone
 	}
-	if authMethod != "none" && authMethod != "client_secret_post" {
-		authMethod = "none"
+	if authMethod != model.OAuthAuthMethodNone && authMethod != model.OAuthAuthMethodClientSecretPost {
+		authMethod = model.OAuthAuthMethodNone
 	}
 
 	clientID, err := security.GeneratePrefixedToken("vcli_", 16)
@@ -72,9 +72,15 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, in OAuthRegisterInput
 
 	c := &model.OAuthClient{
 		ClientID:                clientID,
+		ClientType:              model.OAuthClientTypeMCP,
 		ClientName:              name,
 		RedirectURIs:            cleaned,
+		AllowedScopes:           []string{"auditor", "operator", "admin"},
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
 		TokenEndpointAuthMethod: authMethod,
+		RequirePKCE:             true,
+		SkipConsent:             false,
+		Enabled:                 true,
 	}
 	if err := s.repo.CreateOAuthClient(ctx, c); err != nil {
 		return nil, err
@@ -106,7 +112,7 @@ func isAllowedOAuthRedirectURI(raw string) bool {
 	case "javascript", "data", "vbscript", "file":
 		return false
 	default:
-		// Native desktop MCP clients may register custom URI schemes (e.g. cursor://, vscode://).
+		// Native desktop clients may register custom URI schemes (e.g. cursor://, vscode://).
 		return len(scheme) >= 2
 	}
 }
@@ -119,35 +125,53 @@ type OAuthAuthorizeParams struct {
 	CodeChallengeMethod string
 	Scope               string
 	State               string
+	Nonce               string
+	Prompt              string
+	MaxAge              string
 	Resource            string
 }
 
-type OAuthConsentInfo struct {
-	Client        model.OAuthClient `json:"client"`
-	User          model.User        `json:"user"`
-	GrantedRole   string            `json:"granted_role"`
-	SuggestedRole string            `json:"suggested_role"`
-	AllowedRoles  []string          `json:"allowed_roles"`
+type OAuthConsentAppSummary struct {
+	ID          uuid.UUID `json:"id"`
+	Code        string    `json:"code"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
 }
 
-func (s *Service) ValidateOAuthAuthorizeParams(ctx context.Context, p OAuthAuthorizeParams) (*model.OAuthClient, error) {
-	if p.ResponseType != "code" {
-		return nil, fmt.Errorf("%w: response_type must be code", ErrOAuthInvalidReq)
-	}
-	if strings.TrimSpace(p.ClientID) == "" {
+type OAuthConsentInfo struct {
+	ClientType    string                  `json:"client_type"`
+	Client        model.OAuthClient       `json:"client"`
+	User          model.User              `json:"user"`
+	HasAccess     bool                    `json:"has_access"`
+	SkipConsent   bool                    `json:"skip_consent"`
+	GrantedRole   string                  `json:"granted_role"`
+	SuggestedRole string                  `json:"suggested_role"`
+	AllowedRoles  []string                `json:"allowed_roles"`
+	App           *OAuthConsentAppSummary `json:"app,omitempty"`
+	AppRole       string                  `json:"app_role,omitempty"`
+	Scopes        []OIDCScopeInfo         `json:"scopes,omitempty"`
+}
+
+// ValidateOAuthClientAndRedirect verifies client_id (registered & enabled) and exact redirect_uri match.
+// Errors from this method MUST NOT trigger redirects to redirect_uri.
+func (s *Service) ValidateOAuthClientAndRedirect(ctx context.Context, clientID, redirectURI string) (*model.OAuthClient, error) {
+	if strings.TrimSpace(clientID) == "" {
 		return nil, fmt.Errorf("%w: missing client_id", ErrOAuthInvalidClient)
 	}
-	client, err := s.repo.GetOAuthClient(ctx, strings.TrimSpace(p.ClientID))
+	client, err := s.repo.GetOAuthClient(ctx, strings.TrimSpace(clientID))
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
 			return nil, fmt.Errorf("%w: unknown client_id", ErrOAuthInvalidClient)
 		}
 		return nil, err
 	}
+	if !client.Enabled {
+		return nil, fmt.Errorf("%w: client is disabled", ErrOAuthInvalidClient)
+	}
 
 	matchedRedirect := false
 	for _, allowed := range client.RedirectURIs {
-		if allowed == p.RedirectURI {
+		if allowed == redirectURI {
 			matchedRedirect = true
 			break
 		}
@@ -155,15 +179,67 @@ func (s *Service) ValidateOAuthAuthorizeParams(ctx context.Context, p OAuthAutho
 	if !matchedRedirect {
 		return nil, fmt.Errorf("%w: redirect_uri does not match registered client", ErrOAuthInvalidReq)
 	}
+	return client, nil
+}
 
-	if strings.TrimSpace(p.CodeChallenge) == "" {
-		return nil, fmt.Errorf("%w: PKCE code_challenge is required", ErrOAuthInvalidReq)
+// ValidateOAuthAuthorizeParams validates all OAuth/OIDC authorize parameters.
+// Returns the resolved client (non-nil once client_id and redirect_uri are verified) and any validation error.
+func (s *Service) ValidateOAuthAuthorizeParams(ctx context.Context, p OAuthAuthorizeParams) (*model.OAuthClient, error) {
+	client, err := s.ValidateOAuthClientAndRedirect(ctx, p.ClientID, p.RedirectURI)
+	if err != nil {
+		return nil, err
 	}
-	if p.CodeChallengeMethod != "" && p.CodeChallengeMethod != "S256" {
-		return nil, fmt.Errorf("%w: only code_challenge_method=S256 is supported", ErrOAuthInvalidReq)
+
+	if p.ResponseType != "code" {
+		return client, fmt.Errorf("%w: response_type must be code", ErrOAuthUnsupportedRespType)
+	}
+
+	pkceRequired := client.ClientType == model.OAuthClientTypeMCP || !client.IsConfidential() || client.RequirePKCE
+	codeChallenge := strings.TrimSpace(p.CodeChallenge)
+	if pkceRequired && codeChallenge == "" {
+		return client, fmt.Errorf("%w: PKCE code_challenge is required", ErrOAuthInvalidReq)
+	}
+	if codeChallenge != "" && p.CodeChallengeMethod != "" && p.CodeChallengeMethod != "S256" {
+		return client, fmt.Errorf("%w: only code_challenge_method=S256 is supported", ErrOAuthInvalidReq)
+	}
+
+	if client.ClientType == model.OAuthClientTypeOIDC {
+		if !hasGrantType(client, "authorization_code") {
+			return client, fmt.Errorf("%w: authorization_code grant is not enabled for this client", ErrOAuthInvalidReq)
+		}
+		if _, err := resolveGrantedOIDCScopes(p.Scope, client.AllowedScopes); err != nil {
+			return client, err
+		}
+		if _, _, err := ParseMaxAge(p.MaxAge); err != nil {
+			return client, err
+		}
+		if err := validatePromptParam(p.Prompt); err != nil {
+			return client, err
+		}
 	}
 
 	return client, nil
+}
+
+func validatePromptParam(prompt string) error {
+	parts := strings.Fields(prompt)
+	if len(parts) == 0 {
+		return nil
+	}
+	hasNone := false
+	for _, tok := range parts {
+		switch tok {
+		case "none":
+			hasNone = true
+		case "login", "consent", "select_account":
+		default:
+			return fmt.Errorf("%w: unsupported prompt value %q", ErrOAuthInvalidReq, tok)
+		}
+	}
+	if hasNone && len(parts) > 1 {
+		return fmt.Errorf("%w: prompt=none cannot be combined with other prompt values", ErrOAuthInvalidReq)
+	}
+	return nil
 }
 
 func (s *Service) GetOAuthConsentInfo(ctx context.Context, user *model.User, p OAuthAuthorizeParams) (*OAuthConsentInfo, error) {
@@ -171,11 +247,42 @@ func (s *Service) GetOAuthConsentInfo(ctx context.Context, user *model.User, p O
 	if err != nil {
 		return nil, err
 	}
+
+	if client.ClientType == model.OAuthClientTypeOIDC {
+		grantedScopes, err := resolveGrantedOIDCScopes(p.Scope, client.AllowedScopes)
+		if err != nil {
+			return nil, err
+		}
+		app, appRole, allowed, err := s.ResolveUserOIDCAppAccess(ctx, user, client)
+		if err != nil {
+			return nil, err
+		}
+		var appSummary *OAuthConsentAppSummary
+		if app != nil {
+			appSummary = &OAuthConsentAppSummary{
+				ID:          app.ID,
+				Code:        app.Code,
+				Name:        app.Name,
+				Description: app.Description,
+			}
+		}
+		return &OAuthConsentInfo{
+			ClientType:  model.OAuthClientTypeOIDC,
+			Client:      *client,
+			User:        *user,
+			HasAccess:   allowed,
+			SkipConsent: client.SkipConsent && !hasScope(p.Prompt, "consent"),
+			App:         appSummary,
+			AppRole:     appRole,
+			Scopes:      describeOIDCScopes(grantedScopes),
+		}, nil
+	}
+
+	// MCP OAuth 2.1 flow
 	grantedRole, err := s.ResolveUserMCPRole(ctx, user)
 	if err != nil {
 		return nil, err
 	}
-
 	allowed := allowedRolesUpTo(grantedRole)
 	suggested := grantedRole
 	if reqScope := parseScopeRole(p.Scope); reqScope != "" && grantedRole != "" {
@@ -183,8 +290,11 @@ func (s *Service) GetOAuthConsentInfo(ctx context.Context, user *model.User, p O
 	}
 
 	return &OAuthConsentInfo{
+		ClientType:    model.OAuthClientTypeMCP,
 		Client:        *client,
 		User:          *user,
+		HasAccess:     grantedRole != "",
+		SkipConsent:   false,
 		GrantedRole:   grantedRole,
 		SuggestedRole: suggested,
 		AllowedRoles:  allowed,
@@ -216,42 +326,96 @@ func parseScopeRole(scope string) string {
 }
 
 // ApproveOAuthAuthorization creates a short-lived single-use authorization code and returns the callback redirect URL.
-func (s *Service) ApproveOAuthAuthorization(ctx context.Context, user *model.User, p OAuthAuthorizeParams, requestedRole, ip, ua string) (string, error) {
+func (s *Service) ApproveOAuthAuthorization(ctx context.Context, user *model.User, p OAuthAuthorizeParams, requestedRole string, authTime time.Time, ip, ua string) (string, error) {
 	client, err := s.ValidateOAuthAuthorizeParams(ctx, p)
 	if err != nil {
 		return "", err
 	}
-	grantedRole, err := s.ResolveUserMCPRole(ctx, user)
-	if err != nil {
-		return "", err
-	}
-	if grantedRole == "" {
-		return "", ErrNoMCPPermission
+
+	if authTime.IsZero() {
+		authTime = time.Now()
 	}
 
-	effectiveRole := grantedRole
-	if strings.TrimSpace(requestedRole) != "" {
-		norm := NormalizeMCPRole(requestedRole)
-		if norm == "" {
-			return "", fmt.Errorf("%w: invalid role", ErrValidation)
+	var (
+		effectiveRole string
+		grantedScope  string
+		auditAction   string
+		auditMeta     map[string]any
+	)
+
+	if client.ClientType == model.OAuthClientTypeOIDC {
+		app, appRole, allowed, err := s.ResolveUserOIDCAppAccess(ctx, user, client)
+		if err != nil {
+			return "", err
 		}
-		effectiveRole = MinMCPRole(grantedRole, norm)
-	} else if scopeRole := parseScopeRole(p.Scope); scopeRole != "" {
-		effectiveRole = MinMCPRole(grantedRole, scopeRole)
+		if !allowed {
+			return "", ErrNoAppPermission
+		}
+		scopes, err := resolveGrantedOIDCScopes(p.Scope, client.AllowedScopes)
+		if err != nil {
+			return "", err
+		}
+		grantedScope = strings.Join(scopes, " ")
+		effectiveRole = appRole
+		auditAction = "oidc.authorize"
+		appCode := ""
+		if app != nil {
+			appCode = app.Code
+		}
+		auditMeta = map[string]any{
+			"client_name": client.ClientName,
+			"scope":       grantedScope,
+			"app_code":    appCode,
+			"app_role":    appRole,
+		}
+	} else {
+		grantedRole, err := s.ResolveUserMCPRole(ctx, user)
+		if err != nil {
+			return "", err
+		}
+		if grantedRole == "" {
+			return "", ErrNoMCPPermission
+		}
+
+		effectiveRole = grantedRole
+		if strings.TrimSpace(requestedRole) != "" {
+			norm := NormalizeMCPRole(requestedRole)
+			if norm == "" {
+				return "", validationErr("invalid role")
+			}
+			effectiveRole = MinMCPRole(grantedRole, norm)
+		} else if scopeRole := parseScopeRole(p.Scope); scopeRole != "" {
+			effectiveRole = MinMCPRole(grantedRole, scopeRole)
+		}
+		grantedScope = effectiveRole
+		auditAction = "oauth.authorize"
+		auditMeta = map[string]any{
+			"client_name": client.ClientName,
+			"max_role":    effectiveRole,
+		}
 	}
 
 	rawCode, err := security.GeneratePrefixedToken("vcode_", 24)
 	if err != nil {
 		return "", err
 	}
+	codeChallenge := strings.TrimSpace(p.CodeChallenge)
+	codeChallengeMethod := ""
+	if codeChallenge != "" {
+		codeChallengeMethod = "S256"
+	}
+
 	codeRec := &model.OAuthCode{
 		CodeHash:            security.HashToken(rawCode),
 		ClientID:            client.ClientID,
 		UserID:              user.ID,
 		RedirectURI:         p.RedirectURI,
-		CodeChallenge:       p.CodeChallenge,
-		CodeChallengeMethod: "S256",
+		CodeChallenge:       codeChallenge,
+		CodeChallengeMethod: codeChallengeMethod,
 		MaxRole:             effectiveRole,
+		Scope:               grantedScope,
+		Nonce:               strings.TrimSpace(p.Nonce),
+		AuthTime:            authTime,
 		Resource:            strings.TrimSpace(p.Resource),
 		ExpiresAt:           time.Now().Add(oauthCodeTTL),
 	}
@@ -259,40 +423,42 @@ func (s *Service) ApproveOAuthAuthorization(ctx context.Context, user *model.Use
 		return "", err
 	}
 
-	s.recordAudit(ctx, &user.ID, user.Username, "oauth.authorize", "oauth_client", client.ClientID, ip, ua, map[string]any{
-		"client_name": client.ClientName,
-		"max_role":    effectiveRole,
-	})
+	s.recordAudit(ctx, &user.ID, user.Username, auditAction, "oauth_client", client.ClientID, ip, ua, auditMeta)
 
-	cbURL, err := url.Parse(p.RedirectURI)
+	return BuildOAuthCallbackURL(p.RedirectURI, map[string]string{
+		"code":  rawCode,
+		"state": p.State,
+	})
+}
+
+func (s *Service) BuildOAuthDenyRedirect(ctx context.Context, p OAuthAuthorizeParams) (string, error) {
+	if _, err := s.ValidateOAuthClientAndRedirect(ctx, p.ClientID, p.RedirectURI); err != nil {
+		return "", err
+	}
+	return BuildOAuthErrorRedirect(p.RedirectURI, "access_denied", "User denied authorization", p.State)
+}
+
+func BuildOAuthCallbackURL(redirectURI string, params map[string]string) (string, error) {
+	cbURL, err := url.Parse(redirectURI)
 	if err != nil {
 		return "", err
 	}
 	q := cbURL.Query()
-	q.Set("code", rawCode)
-	if p.State != "" {
-		q.Set("state", p.State)
+	for k, v := range params {
+		if v != "" {
+			q.Set(k, v)
+		}
 	}
 	cbURL.RawQuery = q.Encode()
 	return cbURL.String(), nil
 }
 
-func (s *Service) BuildOAuthDenyRedirect(ctx context.Context, p OAuthAuthorizeParams) (string, error) {
-	if _, err := s.ValidateOAuthAuthorizeParams(ctx, p); err != nil {
-		return "", err
-	}
-	cbURL, err := url.Parse(p.RedirectURI)
-	if err != nil {
-		return "", err
-	}
-	q := cbURL.Query()
-	q.Set("error", "access_denied")
-	q.Set("error_description", "User denied authorization")
-	if p.State != "" {
-		q.Set("state", p.State)
-	}
-	cbURL.RawQuery = q.Encode()
-	return cbURL.String(), nil
+func BuildOAuthErrorRedirect(redirectURI, errCode, errDesc, state string) (string, error) {
+	return BuildOAuthCallbackURL(redirectURI, map[string]string{
+		"error":             errCode,
+		"error_description": errDesc,
+		"state":             state,
+	})
 }
 
 type OAuthTokenResponse struct {
@@ -300,12 +466,48 @@ type OAuthTokenResponse struct {
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int64  `json:"expires_in"`
 	RefreshToken string `json:"refresh_token,omitempty"`
+	IDToken      string `json:"id_token,omitempty"`
 	Scope        string `json:"scope,omitempty"`
 }
 
-func (s *Service) ExchangeOAuthAuthorizationCode(ctx context.Context, clientID, rawCode, redirectURI, codeVerifier, ip, ua string) (*OAuthTokenResponse, error) {
-	if strings.TrimSpace(rawCode) == "" || strings.TrimSpace(codeVerifier) == "" {
-		return nil, fmt.Errorf("%w: missing code or code_verifier", ErrOAuthInvalidReq)
+func (s *Service) authenticateOAuthClient(ctx context.Context, clientID, clientSecret string) (*model.OAuthClient, error) {
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" {
+		return nil, fmt.Errorf("%w: missing client_id", ErrOAuthInvalidClient)
+	}
+	client, err := s.repo.GetOAuthClient(ctx, clientID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, fmt.Errorf("%w: unknown client_id", ErrOAuthInvalidClient)
+		}
+		return nil, err
+	}
+	if !client.Enabled {
+		return nil, fmt.Errorf("%w: client is disabled", ErrOAuthInvalidClient)
+	}
+	if client.ClientType == model.OAuthClientTypeOIDC && client.IsConfidential() {
+		if clientSecret == "" {
+			return nil, fmt.Errorf("%w: missing client_secret", ErrOAuthInvalidClient)
+		}
+		if !security.ConstantTimeEqualHash(security.HashToken(clientSecret), client.ClientSecretHash) {
+			return nil, fmt.Errorf("%w: invalid client_secret", ErrOAuthInvalidClient)
+		}
+	}
+	return client, nil
+}
+
+func (s *Service) ExchangeOAuthAuthorizationCode(ctx context.Context, clientID, clientSecret, rawCode, redirectURI, codeVerifier, ip, ua string) (*OAuthTokenResponse, error) {
+	if strings.TrimSpace(rawCode) == "" {
+		return nil, fmt.Errorf("%w: missing code", ErrOAuthInvalidReq)
+	}
+
+	var authedClient *model.OAuthClient
+	if strings.TrimSpace(clientID) != "" {
+		var err error
+		authedClient, err = s.authenticateOAuthClient(ctx, clientID, clientSecret)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	codeRec, err := s.repo.ConsumeOAuthCode(ctx, security.HashToken(strings.TrimSpace(rawCode)))
@@ -316,22 +518,51 @@ func (s *Service) ExchangeOAuthAuthorizationCode(ctx context.Context, clientID, 
 		return nil, err
 	}
 
-	if clientID != "" && codeRec.ClientID != clientID {
+	if authedClient == nil {
+		authedClient, err = s.authenticateOAuthClient(ctx, codeRec.ClientID, clientSecret)
+		if err != nil {
+			return nil, err
+		}
+	} else if codeRec.ClientID != authedClient.ClientID {
 		return nil, fmt.Errorf("%w: client_id mismatch", ErrOAuthInvalidGrant)
 	}
-	if redirectURI != "" && codeRec.RedirectURI != redirectURI {
+
+	if authedClient.ClientType == model.OAuthClientTypeOIDC {
+		if redirectURI != codeRec.RedirectURI {
+			return nil, fmt.Errorf("%w: redirect_uri mismatch", ErrOAuthInvalidGrant)
+		}
+	} else if redirectURI != "" && codeRec.RedirectURI != redirectURI {
 		return nil, fmt.Errorf("%w: redirect_uri mismatch", ErrOAuthInvalidGrant)
 	}
-	if !security.VerifyPKCES256(codeVerifier, codeRec.CodeChallenge) {
-		return nil, fmt.Errorf("%w: PKCE verification failed", ErrOAuthInvalidGrant)
+
+	// Verify PKCE whenever a code_challenge was recorded (always true for MCP, public OIDC, and require_pkce clients).
+	if codeRec.CodeChallenge != "" {
+		if strings.TrimSpace(codeVerifier) == "" {
+			return nil, fmt.Errorf("%w: missing code_verifier", ErrOAuthInvalidReq)
+		}
+		if !security.VerifyPKCES256(codeVerifier, codeRec.CodeChallenge) {
+			return nil, fmt.Errorf("%w: PKCE verification failed", ErrOAuthInvalidGrant)
+		}
 	}
 
+	if authedClient.ClientType == model.OAuthClientTypeOIDC {
+		return s.mintOIDCTokenSet(ctx, authedClient, codeRec.UserID, codeRec.Scope, codeRec.Nonce, codeRec.AuthTime, ip, ua)
+	}
 	return s.mintOAuthTokenPair(ctx, codeRec.ClientID, codeRec.UserID, codeRec.MaxRole, ip, ua)
 }
 
-func (s *Service) RefreshOAuthToken(ctx context.Context, clientID, rawRefreshToken, ip, ua string) (*OAuthTokenResponse, error) {
+func (s *Service) RefreshOAuthToken(ctx context.Context, clientID, clientSecret, rawRefreshToken, ip, ua string) (*OAuthTokenResponse, error) {
 	if strings.TrimSpace(rawRefreshToken) == "" {
 		return nil, fmt.Errorf("%w: missing refresh_token", ErrOAuthInvalidReq)
+	}
+
+	var authedClient *model.OAuthClient
+	if strings.TrimSpace(clientID) != "" {
+		var err error
+		authedClient, err = s.authenticateOAuthClient(ctx, clientID, clientSecret)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	rtRec, err := s.repo.ConsumeOAuthRefreshToken(ctx, security.HashToken(strings.TrimSpace(rawRefreshToken)))
@@ -341,10 +572,22 @@ func (s *Service) RefreshOAuthToken(ctx context.Context, clientID, rawRefreshTok
 		}
 		return nil, err
 	}
-	if clientID != "" && rtRec.ClientID != clientID {
+
+	if authedClient == nil {
+		authedClient, err = s.authenticateOAuthClient(ctx, rtRec.ClientID, clientSecret)
+		if err != nil {
+			return nil, err
+		}
+	} else if rtRec.ClientID != authedClient.ClientID {
 		return nil, fmt.Errorf("%w: client_id mismatch", ErrOAuthInvalidGrant)
 	}
 
+	if authedClient.ClientType == model.OAuthClientTypeOIDC {
+		if !hasGrantType(authedClient, "refresh_token") {
+			return nil, fmt.Errorf("%w: refresh_token grant is not enabled for this client", ErrOAuthInvalidGrant)
+		}
+		return s.mintOIDCTokenSet(ctx, authedClient, rtRec.UserID, rtRec.Scope, "", rtRec.AuthTime, ip, ua)
+	}
 	return s.mintOAuthTokenPair(ctx, rtRec.ClientID, rtRec.UserID, rtRec.MaxRole, ip, ua)
 }
 
@@ -405,6 +648,7 @@ func (s *Service) mintOAuthTokenPair(ctx context.Context, clientID string, userI
 		ClientID:  clientID,
 		UserID:    user.ID,
 		MaxRole:   effectiveRole,
+		Scope:     effectiveRole,
 		ExpiresAt: time.Now().Add(oauthRefreshTokenTTL),
 	}
 	if err := s.repo.CreateOAuthRefreshToken(ctx, refreshRec); err != nil {

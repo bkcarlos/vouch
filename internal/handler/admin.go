@@ -156,27 +156,39 @@ func (h *Handler) AdminListApps(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, apps)
 }
 
-func (h *Handler) AdminCreateApp(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Code            string `json:"code"`
-		Name            string `json:"name"`
-		Description     string `json:"description"`
-		MatchHost       string `json:"match_host"`
-		MatchPathPrefix string `json:"match_path_prefix"`
-		AccessMode      string `json:"access_mode"`
-		DefaultRole     string `json:"default_role"`
-		HomeURL         string `json:"home_url"`
-		IconURL         string `json:"icon_url"`
-		ShowInPortal    bool   `json:"show_in_portal"`
-		Enabled         bool   `json:"enabled"`
-		SortOrder       int    `json:"sort_order"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "请求体 JSON 格式错误")
-		return
-	}
-	actor := &currentSession(r).User
-	app, err := h.svc.AdminCreateApp(r.Context(), actor, service.AppInput{
+type adminAppOIDCReq struct {
+	Enabled                 bool     `json:"enabled"`
+	ClientID                string   `json:"client_id"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	PostLogoutRedirectURIs  []string `json:"post_logout_redirect_uris"`
+	AllowedScopes           []string `json:"allowed_scopes"`
+	GrantTypes              []string `json:"grant_types"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+	RequirePKCE             bool     `json:"require_pkce"`
+	SkipConsent             bool     `json:"skip_consent"`
+	IDTokenTTLSeconds       int      `json:"id_token_ttl_seconds"`
+	AccessTokenTTLSeconds   int      `json:"access_token_ttl_seconds"`
+	RefreshTokenTTLSeconds  int      `json:"refresh_token_ttl_seconds"`
+}
+
+type adminAppReq struct {
+	Code            string           `json:"code"`
+	Name            string           `json:"name"`
+	Description     string           `json:"description"`
+	MatchHost       string           `json:"match_host"`
+	MatchPathPrefix string           `json:"match_path_prefix"`
+	AccessMode      string           `json:"access_mode"`
+	DefaultRole     string           `json:"default_role"`
+	HomeURL         string           `json:"home_url"`
+	IconURL         string           `json:"icon_url"`
+	ShowInPortal    bool             `json:"show_in_portal"`
+	Enabled         bool             `json:"enabled"`
+	SortOrder       int              `json:"sort_order"`
+	OIDC            *adminAppOIDCReq `json:"oidc"`
+}
+
+func toServiceAppInput(req adminAppReq) service.AppInput {
+	in := service.AppInput{
 		Code:            req.Code,
 		Name:            req.Name,
 		Description:     req.Description,
@@ -189,7 +201,34 @@ func (h *Handler) AdminCreateApp(w http.ResponseWriter, r *http.Request) {
 		ShowInPortal:    req.ShowInPortal,
 		Enabled:         req.Enabled,
 		SortOrder:       req.SortOrder,
-	}, h.clientIP(r), r.UserAgent())
+	}
+	if req.OIDC != nil {
+		in.OIDC = &service.AppOIDCInput{
+			Enabled:                 req.OIDC.Enabled,
+			ClientID:                req.OIDC.ClientID,
+			RedirectURIs:            req.OIDC.RedirectURIs,
+			PostLogoutRedirectURIs:  req.OIDC.PostLogoutRedirectURIs,
+			AllowedScopes:           req.OIDC.AllowedScopes,
+			GrantTypes:              req.OIDC.GrantTypes,
+			TokenEndpointAuthMethod: req.OIDC.TokenEndpointAuthMethod,
+			RequirePKCE:             req.OIDC.RequirePKCE,
+			SkipConsent:             req.OIDC.SkipConsent,
+			IDTokenTTLSeconds:       req.OIDC.IDTokenTTLSeconds,
+			AccessTokenTTLSeconds:   req.OIDC.AccessTokenTTLSeconds,
+			RefreshTokenTTLSeconds:  req.OIDC.RefreshTokenTTLSeconds,
+		}
+	}
+	return in
+}
+
+func (h *Handler) AdminCreateApp(w http.ResponseWriter, r *http.Request) {
+	var req adminAppReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "请求体 JSON 格式错误")
+		return
+	}
+	actor := &currentSession(r).User
+	app, err := h.svc.AdminCreateApp(r.Context(), actor, toServiceAppInput(req), h.clientIP(r), r.UserAgent())
 	if err != nil {
 		h.handleServiceErr(w, err)
 		return
@@ -203,44 +242,42 @@ func (h *Handler) AdminUpdateApp(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "无效的应用 ID")
 		return
 	}
-	var req struct {
-		Code            string `json:"code"`
-		Name            string `json:"name"`
-		Description     string `json:"description"`
-		MatchHost       string `json:"match_host"`
-		MatchPathPrefix string `json:"match_path_prefix"`
-		AccessMode      string `json:"access_mode"`
-		DefaultRole     string `json:"default_role"`
-		HomeURL         string `json:"home_url"`
-		IconURL         string `json:"icon_url"`
-		ShowInPortal    bool   `json:"show_in_portal"`
-		Enabled         bool   `json:"enabled"`
-		SortOrder       int    `json:"sort_order"`
-	}
+	var req adminAppReq
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "请求体 JSON 格式错误")
 		return
 	}
 	actor := &currentSession(r).User
-	app, err := h.svc.AdminUpdateApp(r.Context(), actor, id, service.AppInput{
-		Code:            req.Code,
-		Name:            req.Name,
-		Description:     req.Description,
-		MatchHost:       req.MatchHost,
-		MatchPathPrefix: req.MatchPathPrefix,
-		AccessMode:      req.AccessMode,
-		DefaultRole:     req.DefaultRole,
-		HomeURL:         req.HomeURL,
-		IconURL:         req.IconURL,
-		ShowInPortal:    req.ShowInPortal,
-		Enabled:         req.Enabled,
-		SortOrder:       req.SortOrder,
-	}, h.clientIP(r), r.UserAgent())
+	app, err := h.svc.AdminUpdateApp(r.Context(), actor, id, toServiceAppInput(req), h.clientIP(r), r.UserAgent())
 	if err != nil {
 		h.handleServiceErr(w, err)
 		return
 	}
 	writeData(w, http.StatusOK, app)
+}
+
+func (h *Handler) AdminRotateAppOIDCSecret(w http.ResponseWriter, r *http.Request) {
+	id, err := parseUUIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "无效的应用 ID")
+		return
+	}
+	actor := &currentSession(r).User
+	app, err := h.svc.AdminRotateAppOIDCSecret(r.Context(), actor, id, h.clientIP(r), r.UserAgent())
+	if err != nil {
+		h.handleServiceErr(w, err)
+		return
+	}
+	writeData(w, http.StatusOK, app)
+}
+
+func (h *Handler) AdminGetOIDCInfo(w http.ResponseWriter, r *http.Request) {
+	info, err := h.svc.GetOIDCProviderInfo(r.Context())
+	if err != nil {
+		h.handleServiceErr(w, err)
+		return
+	}
+	writeData(w, http.StatusOK, info)
 }
 
 func (h *Handler) AdminDeleteApp(w http.ResponseWriter, r *http.Request) {

@@ -1,15 +1,17 @@
 package server
 
 import (
+	"context"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"path"
+	"runtime/debug"
 	"strings"
 	"time"
 
+	gpmiddleware "github.com/bkcarlos/goparts/middleware"
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 
 	"vouch/internal/handler"
 )
@@ -17,8 +19,16 @@ import (
 func NewRouter(h *handler.Handler, webFS fs.FS, logger *slog.Logger, mcpHandler ...http.Handler) http.Handler {
 	r := chi.NewRouter()
 
-	r.Use(middleware.RequestID)
-	r.Use(middleware.Recoverer)
+	r.Use(adaptMiddleware(gpmiddleware.RequestID(false)))
+	r.Use(adaptMiddleware(gpmiddleware.Recover(func(ctx context.Context, recovered any) {
+		if logger != nil {
+			logger.ErrorContext(ctx, "http handler panicked",
+				"panic", recovered,
+				"request_id", gpmiddleware.ID(ctx),
+				"stack", string(debug.Stack()),
+			)
+		}
+	})))
 	r.Use(securityHeaders)
 	r.Use(requestLogger(logger))
 
@@ -26,21 +36,42 @@ func NewRouter(h *handler.Handler, webFS fs.FS, logger *slog.Logger, mcpHandler 
 	r.Get("/healthz", h.Healthz)
 	r.Get("/readyz", h.Readyz)
 
-	// MCP OAuth 2.1 Discovery & Protocol Endpoints (RFC 9728 / RFC 8414 / RFC 7591 / RFC 6749)
+	var spaFallback http.Handler
+	if webFS != nil {
+		spaFallback = spaHandler(webFS)
+	}
+
+	// OIDC 1.0 & OAuth 2.1 Discovery & Protocol Endpoints
+	// (OpenID Connect Core/Discovery/RP-Initiated Logout + RFC 9728 / 8414 / 7591 / 7517 / 7009 / 6749)
 	r.Get("/.well-known/oauth-protected-resource", h.OAuthProtectedResourceMetadata)
 	r.Get("/.well-known/oauth-protected-resource/mcp", h.OAuthProtectedResourceMetadata)
 	r.Get("/.well-known/oauth-authorization-server", h.OAuthAuthorizationServerMetadata)
 	r.Get("/.well-known/openid-configuration", h.OAuthAuthorizationServerMetadata)
+	r.Get("/.well-known/jwks.json", h.OIDCJWKS)
+	r.Options("/.well-known/openid-configuration", h.OAuthCORSPreflight("GET, OPTIONS"))
+	r.Options("/.well-known/oauth-authorization-server", h.OAuthCORSPreflight("GET, OPTIONS"))
+	r.Options("/.well-known/jwks.json", h.OAuthCORSPreflight("GET, OPTIONS"))
+
+	r.Get("/oauth/authorize", h.OAuthAuthorize(spaFallback))
 	r.Post("/oauth/register", h.OAuthRegister)
 	r.Post("/oauth/token", h.OAuthToken)
+	r.Options("/oauth/token", h.OAuthCORSPreflight("POST, OPTIONS"))
+	r.Get("/oauth/userinfo", h.OIDCUserInfo)
+	r.Post("/oauth/userinfo", h.OIDCUserInfo)
+	r.Options("/oauth/userinfo", h.OAuthCORSPreflight("GET, POST, OPTIONS"))
+	r.Post("/oauth/revoke", h.OAuthRevoke)
+	r.Options("/oauth/revoke", h.OAuthCORSPreflight("POST, OPTIONS"))
+	r.Get("/oauth/logout", h.OIDCEndSession)
+	r.Post("/oauth/logout", h.OIDCEndSession)
 
 	// MCP Streamable HTTP endpoint (authenticated via user OAuth / personal Bearer token)
 	if len(mcpHandler) > 0 && mcpHandler[0] != nil {
-		r.Handle("/mcp", mcpHandler[0])
+		r.With(adaptMiddleware(gpmiddleware.BodyLimit(2<<20))).Handle("/mcp", mcpHandler[0])
 	}
 
 	// API routes
 	r.Route("/api", func(r chi.Router) {
+		r.Use(adaptMiddleware(gpmiddleware.BodyLimit(1 << 20)))
 		// Forward Auth endpoint (called internally by Caddy / Nginx)
 		r.Get("/auth/verify", h.Verify)
 
@@ -97,6 +128,8 @@ func NewRouter(h *handler.Handler, webFS fs.FS, logger *slog.Logger, mcpHandler 
 			r.Post("/apps", h.AdminCreateApp)
 			r.Put("/apps/{id}", h.AdminUpdateApp)
 			r.Delete("/apps/{id}", h.AdminDeleteApp)
+			r.Post("/apps/{id}/oidc/rotate-secret", h.AdminRotateAppOIDCSecret)
+			r.Get("/oidc-info", h.AdminGetOIDCInfo)
 
 			r.Get("/grants", h.AdminListGrants)
 			r.Put("/grants", h.AdminUpsertGrant)
@@ -110,8 +143,8 @@ func NewRouter(h *handler.Handler, webFS fs.FS, logger *slog.Logger, mcpHandler 
 	})
 
 	// Embedded Vue 3 SPA static files + History API fallback
-	if webFS != nil {
-		r.Handle("/*", spaHandler(webFS))
+	if spaFallback != nil {
+		r.Handle("/*", spaFallback)
 	}
 
 	return r
@@ -171,12 +204,47 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+func adaptMiddleware(m gpmiddleware.Middleware) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return m(next)
+	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusRecorder) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *statusRecorder) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusRecorder) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
 func requestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
-			ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+			ww := &statusRecorder{ResponseWriter: w}
 			next.ServeHTTP(ww, r)
+			if logger == nil {
+				return
+			}
+
+			status := ww.status
+			if status == 0 {
+				status = http.StatusOK
+			}
 
 			// Keep verify/health logs at debug level to avoid log floods on high-traffic gateways.
 			level := slog.LevelInfo
@@ -184,9 +252,10 @@ func requestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 				level = slog.LevelDebug
 			}
 			logger.Log(r.Context(), level, "http request",
+				"request_id", gpmiddleware.ID(r.Context()),
 				"method", r.Method,
 				"path", r.URL.Path,
-				"status", ww.Status(),
+				"status", status,
 				"duration_ms", time.Since(start).Milliseconds(),
 				"remote", r.RemoteAddr,
 			)

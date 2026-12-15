@@ -19,13 +19,17 @@ const redirectParam = () => {
   return typeof r === 'string' ? r : ''
 }
 
+const isReauth = () => route.query.reauth === '1'
+
 onMounted(async () => {
   if (!auth.initialized) {
     await auth.fetchMe()
   }
-  if (auth.user) {
+  if (auth.user && !isReauth()) {
     const target = redirectParam()
-    if (target && target.startsWith('/') && !target.startsWith('//')) {
+    if (target && target.startsWith('/oauth/authorize')) {
+      window.location.href = target
+    } else if (target && target.startsWith('/') && !target.startsWith('//')) {
       router.replace(target)
     } else {
       router.replace('/portal')
@@ -42,7 +46,11 @@ async function onSubmit() {
   submitting.value = true
   try {
     const redirectUrl = await auth.login(username.value.trim(), password.value, redirectParam())
-    if (redirectUrl.startsWith('http://') || redirectUrl.startsWith('https://')) {
+    if (
+      redirectUrl.startsWith('http://') ||
+      redirectUrl.startsWith('https://') ||
+      redirectUrl.startsWith('/oauth/authorize')
+    ) {
       window.location.href = redirectUrl
     } else {
       router.replace(redirectUrl || '/portal')
@@ -70,6 +78,13 @@ async function onSubmit() {
         class="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4"
         @submit.prevent="onSubmit"
       >
+        <div
+          v-if="isReauth()"
+          class="text-sm text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg px-3.5 py-2.5"
+        >
+          目标应用要求重新验证您的登录身份，请再次输入账号密码。
+        </div>
+
         <div
           v-if="errorMsg"
           class="text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-3.5 py-2.5"

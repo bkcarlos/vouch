@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/google/uuid"
@@ -26,13 +25,13 @@ func normalizeRoleInput(in *RoleInput) error {
 	in.Description = strings.TrimSpace(in.Description)
 
 	if !appCodeRe.MatchString(in.Code) {
-		return fmt.Errorf("%w: 角色标识 code 须为 2-64 位字母、数字或 ._-", ErrValidation)
+		return validationErr("角色标识 code 须为 2-64 位字母、数字或 ._-")
 	}
 	if in.Name == "" {
-		return fmt.Errorf("%w: 角色名称不能为空", ErrValidation)
+		return validationErr("角色名称不能为空")
 	}
 	if len(in.Name) > 128 {
-		return fmt.Errorf("%w: 角色名称过长", ErrValidation)
+		return validationErr("角色名称过长")
 	}
 	if in.Apps != nil {
 		normalized, err := normalizeRoleApps(*in.Apps)
@@ -49,7 +48,7 @@ func normalizeRoleApps(apps []model.RoleAppGrant) ([]model.RoleAppGrant, error) 
 	seen := make(map[uuid.UUID]struct{}, len(apps))
 	for _, item := range apps {
 		if item.AppID == uuid.Nil {
-			return nil, fmt.Errorf("%w: 无效的应用 ID", ErrValidation)
+			return nil, validationErr("无效的应用 ID")
 		}
 		if _, dup := seen[item.AppID]; dup {
 			continue
@@ -60,7 +59,7 @@ func normalizeRoleApps(apps []model.RoleAppGrant) ([]model.RoleAppGrant, error) 
 			role = "user"
 		}
 		if len(role) > 64 {
-			return nil, fmt.Errorf("%w: 应用内角色名过长", ErrValidation)
+			return nil, validationErr("应用内角色名过长")
 		}
 		out = append(out, model.RoleAppGrant{
 			AppID:   item.AppID,
@@ -87,7 +86,7 @@ func (s *Service) AdminCreateRole(ctx context.Context, actor *model.User, in Rol
 		return nil, err
 	}
 	if strings.EqualFold(in.Code, model.SystemRoleSuperAdmin) {
-		return nil, fmt.Errorf("%w: %s 为系统保留角色标识", ErrForbiddenAction, model.SystemRoleSuperAdmin)
+		return nil, forbiddenErr("%s 为系统保留角色标识", model.SystemRoleSuperAdmin)
 	}
 
 	var apps []model.RoleAppGrant
@@ -129,7 +128,7 @@ func (s *Service) AdminUpdateRole(ctx context.Context, actor *model.User, id uui
 	}
 	if existing.IsSystem {
 		if !strings.EqualFold(in.Code, existing.Code) {
-			return nil, fmt.Errorf("%w: 系统内置角色不能修改标识 code", ErrForbiddenAction)
+			return nil, forbiddenErr("系统内置角色不能修改标识 code")
 		}
 		in.Code = existing.Code
 		// System super_admin role has implicit wildcard app access; do not persist per-app rows.
@@ -140,11 +139,11 @@ func (s *Service) AdminUpdateRole(ctx context.Context, actor *model.User, id uui
 				return nil, err
 			}
 			if activeCount < 1 {
-				return nil, fmt.Errorf("%w: 至少需要保留一个活跃的超级管理员", ErrForbiddenAction)
+				return nil, forbiddenErr("至少需要保留一个活跃的超级管理员")
 			}
 		}
 	} else if strings.EqualFold(in.Code, model.SystemRoleSuperAdmin) {
-		return nil, fmt.Errorf("%w: %s 为系统保留角色标识", ErrForbiddenAction, model.SystemRoleSuperAdmin)
+		return nil, forbiddenErr("%s 为系统保留角色标识", model.SystemRoleSuperAdmin)
 	}
 
 	role := &model.Role{
@@ -179,7 +178,7 @@ func (s *Service) AdminDeleteRole(ctx context.Context, actor *model.User, id uui
 		return err
 	}
 	if existing.IsSystem {
-		return fmt.Errorf("%w: 不能删除系统内置角色", ErrForbiddenAction)
+		return forbiddenErr("不能删除系统内置角色")
 	}
 	if err := s.repo.DeleteRole(ctx, id); err != nil {
 		return err
@@ -198,7 +197,7 @@ func (s *Service) AdminSetRoleApps(ctx context.Context, actor *model.User, roleI
 		return nil, err
 	}
 	if existing.IsSystem {
-		return nil, fmt.Errorf("%w: 系统内置角色默认拥有全部应用权限，无需手动配置应用", ErrForbiddenAction)
+		return nil, forbiddenErr("系统内置角色默认拥有全部应用权限，无需手动配置应用")
 	}
 	normalized, err := normalizeRoleApps(apps)
 	if err != nil {
@@ -225,7 +224,7 @@ func (s *Service) AdminSetRoleMembers(ctx context.Context, actor *model.User, ro
 			return nil, err
 		}
 		if activeCount < 1 {
-			return nil, fmt.Errorf("%w: 至少需要保留一个活跃的超级管理员", ErrForbiddenAction)
+			return nil, forbiddenErr("至少需要保留一个活跃的超级管理员")
 		}
 	}
 	if err := s.repo.ReplaceRoleMembers(ctx, roleID, userIDs); err != nil {
@@ -253,7 +252,7 @@ func (s *Service) AdminSetUserRoles(ctx context.Context, actor *model.User, user
 			return nil, err
 		}
 		if count <= 1 {
-			return nil, fmt.Errorf("%w: 不能降级最后一个活跃的超级管理员", ErrForbiddenAction)
+			return nil, forbiddenErr("不能降级最后一个活跃的超级管理员")
 		}
 	}
 	if err := s.repo.ReplaceUserRoles(ctx, userID, roleIDs); err != nil {
@@ -285,7 +284,7 @@ func (s *Service) AdminSetUserSuperAdminRole(ctx context.Context, actor *model.U
 			return nil, err
 		}
 		if count <= 1 {
-			return nil, fmt.Errorf("%w: 不能降级最后一个活跃的超级管理员", ErrForbiddenAction)
+			return nil, forbiddenErr("不能降级最后一个活跃的超级管理员")
 		}
 	}
 	if grant {

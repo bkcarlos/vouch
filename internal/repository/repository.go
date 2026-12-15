@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bkcarlos/goparts/apperror"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -17,8 +18,8 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrConflict = errors.New("conflict")
+	ErrNotFound = apperror.New("NOT_FOUND", "资源不存在")
+	ErrConflict = apperror.New("CONFLICT", "数据已存在（唯一标识或规则冲突）")
 )
 
 type Repository struct {
@@ -275,12 +276,97 @@ func (r *Repository) DeleteUser(ctx context.Context, id uuid.UUID) error {
 
 // ---------- Apps ----------
 
+const appSelectCols = `
+	a.id, a.code, a.name, a.description, a.match_host, a.match_path_prefix,
+	a.access_mode, a.default_role, a.home_url, a.icon_url,
+	a.show_in_portal, a.enabled, a.sort_order, a.created_at, a.updated_at,
+	c.client_id, c.client_secret_prefix,
+	c.redirect_uris, c.post_logout_redirect_uris, c.allowed_scopes, c.grant_types,
+	c.token_endpoint_auth_method, c.require_pkce, c.skip_consent,
+	c.id_token_ttl_seconds, c.access_token_ttl_seconds, c.refresh_token_ttl_seconds`
+
+const appFromClause = `
+	FROM apps a
+	LEFT JOIN oauth_clients c ON c.app_id = a.id AND c.client_type = 'oidc'`
+
+func scanApp(row pgx.Row) (*model.App, error) {
+	a := &model.App{}
+	var (
+		clientID        *string
+		secretPrefix    *string
+		redirectURIs    []string
+		logoutURIs      []string
+		allowedScopes   []string
+		grantTypes      []string
+		authMethod      *string
+		requirePKCE     *bool
+		skipConsent     *bool
+		idTTL           *int
+		accessTTL       *int
+		refreshTTL      *int
+	)
+	err := row.Scan(
+		&a.ID, &a.Code, &a.Name, &a.Description, &a.MatchHost, &a.MatchPathPrefix,
+		&a.AccessMode, &a.DefaultRole, &a.HomeURL, &a.IconURL,
+		&a.ShowInPortal, &a.Enabled, &a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
+		&clientID, &secretPrefix,
+		&redirectURIs, &logoutURIs, &allowedScopes, &grantTypes,
+		&authMethod, &requirePKCE, &skipConsent,
+		&idTTL, &accessTTL, &refreshTTL,
+	)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if clientID != nil && *clientID != "" {
+		if redirectURIs == nil {
+			redirectURIs = []string{}
+		}
+		if logoutURIs == nil {
+			logoutURIs = []string{}
+		}
+		if allowedScopes == nil {
+			allowedScopes = []string{}
+		}
+		if grantTypes == nil {
+			grantTypes = []string{}
+		}
+		cfg := &model.AppOIDCConfig{
+			ClientID:               *clientID,
+			RedirectURIs:           redirectURIs,
+			PostLogoutRedirectURIs: logoutURIs,
+			AllowedScopes:          allowedScopes,
+			GrantTypes:             grantTypes,
+		}
+		if secretPrefix != nil {
+			cfg.ClientSecretPrefix = *secretPrefix
+		}
+		if authMethod != nil {
+			cfg.TokenEndpointAuthMethod = *authMethod
+		}
+		if requirePKCE != nil {
+			cfg.RequirePKCE = *requirePKCE
+		}
+		if skipConsent != nil {
+			cfg.SkipConsent = *skipConsent
+		}
+		if idTTL != nil {
+			cfg.IDTokenTTLSeconds = *idTTL
+		}
+		if accessTTL != nil {
+			cfg.AccessTokenTTLSeconds = *accessTTL
+		}
+		if refreshTTL != nil {
+			cfg.RefreshTokenTTLSeconds = *refreshTTL
+		}
+		a.OIDC = cfg
+	}
+	return a, nil
+}
+
 func (r *Repository) ListApps(ctx context.Context) ([]model.App, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT id, code, name, description, match_host, match_path_prefix, access_mode, default_role,
-		       home_url, icon_url, show_in_portal, enabled, sort_order, created_at, updated_at
-		FROM apps
-		ORDER BY sort_order ASC, created_at ASC`)
+		SELECT `+appSelectCols+appFromClause+`
+		ORDER BY a.sort_order ASC, a.created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -288,15 +374,11 @@ func (r *Repository) ListApps(ctx context.Context) ([]model.App, error) {
 
 	var apps []model.App
 	for rows.Next() {
-		var a model.App
-		if err := rows.Scan(
-			&a.ID, &a.Code, &a.Name, &a.Description, &a.MatchHost, &a.MatchPathPrefix,
-			&a.AccessMode, &a.DefaultRole, &a.HomeURL, &a.IconURL,
-			&a.ShowInPortal, &a.Enabled, &a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
-		); err != nil {
+		a, err := scanApp(rows)
+		if err != nil {
 			return nil, err
 		}
-		apps = append(apps, a)
+		apps = append(apps, *a)
 	}
 	if apps == nil {
 		apps = []model.App{}
@@ -305,35 +387,13 @@ func (r *Repository) ListApps(ctx context.Context) ([]model.App, error) {
 }
 
 func (r *Repository) GetAppByID(ctx context.Context, id uuid.UUID) (*model.App, error) {
-	a := &model.App{}
-	err := r.pool.QueryRow(ctx, `
-		SELECT id, code, name, description, match_host, match_path_prefix, access_mode, default_role,
-		       home_url, icon_url, show_in_portal, enabled, sort_order, created_at, updated_at
-		FROM apps WHERE id = $1`, id).Scan(
-		&a.ID, &a.Code, &a.Name, &a.Description, &a.MatchHost, &a.MatchPathPrefix,
-		&a.AccessMode, &a.DefaultRole, &a.HomeURL, &a.IconURL,
-		&a.ShowInPortal, &a.Enabled, &a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
-	)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	return a, nil
+	row := r.pool.QueryRow(ctx, `SELECT `+appSelectCols+appFromClause+` WHERE a.id = $1`, id)
+	return scanApp(row)
 }
 
 func (r *Repository) GetAppByCode(ctx context.Context, code string) (*model.App, error) {
-	a := &model.App{}
-	err := r.pool.QueryRow(ctx, `
-		SELECT id, code, name, description, match_host, match_path_prefix, access_mode, default_role,
-		       home_url, icon_url, show_in_portal, enabled, sort_order, created_at, updated_at
-		FROM apps WHERE LOWER(code) = LOWER($1)`, code).Scan(
-		&a.ID, &a.Code, &a.Name, &a.Description, &a.MatchHost, &a.MatchPathPrefix,
-		&a.AccessMode, &a.DefaultRole, &a.HomeURL, &a.IconURL,
-		&a.ShowInPortal, &a.Enabled, &a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
-	)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	return a, nil
+	row := r.pool.QueryRow(ctx, `SELECT `+appSelectCols+appFromClause+` WHERE LOWER(a.code) = LOWER($1)`, code)
+	return scanApp(row)
 }
 
 func (r *Repository) CreateApp(ctx context.Context, a *model.App) error {
@@ -1129,38 +1189,233 @@ func (r *Repository) CleanupExpiredMCPTokens(ctx context.Context) (int64, error)
 	return tag.RowsAffected(), nil
 }
 
-// ---------- OAuth 2.1 for MCP ----------
+// ---------- OAuth 2.1 / OIDC Core ----------
 
-func (r *Repository) CreateOAuthClient(ctx context.Context, c *model.OAuthClient) error {
-	return r.pool.QueryRow(ctx, `
-		INSERT INTO oauth_clients (client_id, client_name, redirect_uris, token_endpoint_auth_method)
-		VALUES ($1, $2, $3, $4)
-		RETURNING created_at`,
-		c.ClientID, c.ClientName, c.RedirectURIs, c.TokenEndpointAuthMethod,
-	).Scan(&c.CreatedAt)
-}
+const oauthClientSelectCols = `
+	c.client_id, c.client_type, c.client_name,
+	c.client_secret_hash, c.client_secret_prefix,
+	c.app_id, COALESCE(a.code, ''), COALESCE(a.name, ''),
+	c.redirect_uris, c.post_logout_redirect_uris, c.allowed_scopes, c.grant_types,
+	c.token_endpoint_auth_method, c.require_pkce, c.skip_consent, c.enabled,
+	c.id_token_ttl_seconds, c.access_token_ttl_seconds, c.refresh_token_ttl_seconds,
+	c.created_at, c.updated_at`
 
-func (r *Repository) GetOAuthClient(ctx context.Context, clientID string) (*model.OAuthClient, error) {
+func scanOAuthClient(row pgx.Row) (*model.OAuthClient, error) {
 	c := &model.OAuthClient{}
-	err := r.pool.QueryRow(ctx, `
-		SELECT client_id, client_name, redirect_uris, token_endpoint_auth_method, created_at
-		FROM oauth_clients
-		WHERE client_id = $1`, clientID).Scan(
-		&c.ClientID, &c.ClientName, &c.RedirectURIs, &c.TokenEndpointAuthMethod, &c.CreatedAt,
+	err := row.Scan(
+		&c.ClientID, &c.ClientType, &c.ClientName,
+		&c.ClientSecretHash, &c.ClientSecretPrefix,
+		&c.AppID, &c.AppCode, &c.AppName,
+		&c.RedirectURIs, &c.PostLogoutRedirectURIs, &c.AllowedScopes, &c.GrantTypes,
+		&c.TokenEndpointAuthMethod, &c.RequirePKCE, &c.SkipConsent, &c.Enabled,
+		&c.IDTokenTTLSeconds, &c.AccessTokenTTLSeconds, &c.RefreshTokenTTLSeconds,
+		&c.CreatedAt, &c.UpdatedAt,
 	)
 	if err != nil {
 		return nil, mapErr(err)
 	}
+	if c.RedirectURIs == nil {
+		c.RedirectURIs = []string{}
+	}
+	if c.PostLogoutRedirectURIs == nil {
+		c.PostLogoutRedirectURIs = []string{}
+	}
+	if c.AllowedScopes == nil {
+		c.AllowedScopes = []string{}
+	}
+	if c.GrantTypes == nil {
+		c.GrantTypes = []string{}
+	}
 	return c, nil
 }
 
-func (r *Repository) CreateOAuthCode(ctx context.Context, code *model.OAuthCode) error {
+func (r *Repository) CreateOAuthClient(ctx context.Context, c *model.OAuthClient) error {
+	if c.ClientType == "" {
+		c.ClientType = model.OAuthClientTypeMCP
+	}
+	if c.RedirectURIs == nil {
+		c.RedirectURIs = []string{}
+	}
+	if c.PostLogoutRedirectURIs == nil {
+		c.PostLogoutRedirectURIs = []string{}
+	}
+	if len(c.AllowedScopes) == 0 {
+		c.AllowedScopes = []string{"openid", "profile", "email", "roles", "offline_access"}
+	}
+	if len(c.GrantTypes) == 0 {
+		c.GrantTypes = []string{"authorization_code", "refresh_token"}
+	}
+	if c.IDTokenTTLSeconds <= 0 {
+		c.IDTokenTTLSeconds = 3600
+	}
+	if c.AccessTokenTTLSeconds <= 0 {
+		c.AccessTokenTTLSeconds = 3600
+	}
+	if c.RefreshTokenTTLSeconds <= 0 {
+		c.RefreshTokenTTLSeconds = 2592000
+	}
 	return r.pool.QueryRow(ctx, `
-		INSERT INTO oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, code_challenge_method, max_role, resource, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		INSERT INTO oauth_clients (
+			client_id, client_type, client_name,
+			client_secret_hash, client_secret_prefix,
+			app_id, redirect_uris, post_logout_redirect_uris,
+			allowed_scopes, grant_types, token_endpoint_auth_method,
+			require_pkce, skip_consent, enabled,
+			id_token_ttl_seconds, access_token_ttl_seconds, refresh_token_ttl_seconds
+		)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+		RETURNING created_at, updated_at`,
+		c.ClientID, c.ClientType, c.ClientName,
+		c.ClientSecretHash, c.ClientSecretPrefix,
+		c.AppID, c.RedirectURIs, c.PostLogoutRedirectURIs,
+		c.AllowedScopes, c.GrantTypes, c.TokenEndpointAuthMethod,
+		c.RequirePKCE, c.SkipConsent, c.Enabled,
+		c.IDTokenTTLSeconds, c.AccessTokenTTLSeconds, c.RefreshTokenTTLSeconds,
+	).Scan(&c.CreatedAt, &c.UpdatedAt)
+}
+
+func (r *Repository) GetOAuthClient(ctx context.Context, clientID string) (*model.OAuthClient, error) {
+	row := r.pool.QueryRow(ctx, `
+		SELECT `+oauthClientSelectCols+`
+		FROM oauth_clients c
+		LEFT JOIN apps a ON a.id = c.app_id
+		WHERE c.client_id = $1`, clientID)
+	return scanOAuthClient(row)
+}
+
+func (r *Repository) GetOIDCClientByAppID(ctx context.Context, appID uuid.UUID) (*model.OAuthClient, error) {
+	row := r.pool.QueryRow(ctx, `
+		SELECT `+oauthClientSelectCols+`
+		FROM oauth_clients c
+		LEFT JOIN apps a ON a.id = c.app_id
+		WHERE c.app_id = $1 AND c.client_type = 'oidc'`, appID)
+	return scanOAuthClient(row)
+}
+
+func (r *Repository) DeleteOIDCClientByAppID(ctx context.Context, appID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `DELETE FROM oauth_clients WHERE app_id = $1 AND client_type = 'oidc'`, appID)
+	return err
+}
+
+func (r *Repository) ListOAuthClients(ctx context.Context, clientType string) ([]model.OAuthClient, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if clientType != "" {
+		rows, err = r.pool.Query(ctx, `
+			SELECT `+oauthClientSelectCols+`
+			FROM oauth_clients c
+			LEFT JOIN apps a ON a.id = c.app_id
+			WHERE c.client_type = $1
+			ORDER BY c.created_at DESC`, clientType)
+	} else {
+		rows, err = r.pool.Query(ctx, `
+			SELECT `+oauthClientSelectCols+`
+			FROM oauth_clients c
+			LEFT JOIN apps a ON a.id = c.app_id
+			ORDER BY c.created_at DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []model.OAuthClient
+	for rows.Next() {
+		c, err := scanOAuthClient(rows)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, *c)
+	}
+	if list == nil {
+		list = []model.OAuthClient{}
+	}
+	return list, rows.Err()
+}
+
+func (r *Repository) UpdateOAuthClient(ctx context.Context, c *model.OAuthClient) error {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE oauth_clients
+		SET client_name = $2,
+		    app_id = $3,
+		    redirect_uris = $4,
+		    post_logout_redirect_uris = $5,
+		    allowed_scopes = $6,
+		    grant_types = $7,
+		    token_endpoint_auth_method = $8,
+		    require_pkce = $9,
+		    skip_consent = $10,
+		    enabled = $11,
+		    id_token_ttl_seconds = $12,
+		    access_token_ttl_seconds = $13,
+		    refresh_token_ttl_seconds = $14,
+		    client_secret_hash = $15,
+		    client_secret_prefix = $16,
+		    updated_at = NOW()
+		WHERE client_id = $1`,
+		c.ClientID, c.ClientName, c.AppID,
+		c.RedirectURIs, c.PostLogoutRedirectURIs,
+		c.AllowedScopes, c.GrantTypes, c.TokenEndpointAuthMethod,
+		c.RequirePKCE, c.SkipConsent, c.Enabled,
+		c.IDTokenTTLSeconds, c.AccessTokenTTLSeconds, c.RefreshTokenTTLSeconds,
+		c.ClientSecretHash, c.ClientSecretPrefix,
+	)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) UpdateOAuthClientSecret(ctx context.Context, clientID, secretHash, secretPrefix string) error {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE oauth_clients
+		SET client_secret_hash = $2,
+		    client_secret_prefix = $3,
+		    updated_at = NOW()
+		WHERE client_id = $1`,
+		clientID, secretHash, secretPrefix,
+	)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) DeleteOAuthClient(ctx context.Context, clientID string) error {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM oauth_clients WHERE client_id = $1`, clientID)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) CreateOAuthCode(ctx context.Context, code *model.OAuthCode) error {
+	authTime := code.AuthTime
+	if authTime.IsZero() {
+		authTime = time.Now()
+	}
+	return r.pool.QueryRow(ctx, `
+		INSERT INTO oauth_codes (
+			code_hash, client_id, user_id, redirect_uri,
+			code_challenge, code_challenge_method,
+			max_role, scope, nonce, auth_time, resource, expires_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		RETURNING id, created_at`,
 		code.CodeHash, code.ClientID, code.UserID, code.RedirectURI,
-		code.CodeChallenge, code.CodeChallengeMethod, code.MaxRole, code.Resource, code.ExpiresAt,
+		code.CodeChallenge, code.CodeChallengeMethod,
+		code.MaxRole, code.Scope, code.Nonce, authTime, code.Resource, code.ExpiresAt,
 	).Scan(&code.ID, &code.CreatedAt)
 }
 
@@ -1171,11 +1426,14 @@ func (r *Repository) ConsumeOAuthCode(ctx context.Context, codeHash string) (*mo
 		UPDATE oauth_codes
 		SET used_at = NOW()
 		WHERE code_hash = $1 AND used_at IS NULL AND expires_at > NOW()
-		RETURNING id, code_hash, client_id, user_id, redirect_uri, code_challenge, code_challenge_method, max_role, resource, expires_at, used_at, created_at`,
+		RETURNING id, code_hash, client_id, user_id, redirect_uri,
+		          code_challenge, code_challenge_method,
+		          max_role, scope, nonce, auth_time, resource, expires_at, used_at, created_at`,
 		codeHash,
 	).Scan(
 		&c.ID, &c.CodeHash, &c.ClientID, &c.UserID, &c.RedirectURI,
-		&c.CodeChallenge, &c.CodeChallengeMethod, &c.MaxRole, &c.Resource,
+		&c.CodeChallenge, &c.CodeChallengeMethod,
+		&c.MaxRole, &c.Scope, &c.Nonce, &c.AuthTime, &c.Resource,
 		&c.ExpiresAt, &c.UsedAt, &c.CreatedAt,
 	)
 	if err != nil {
@@ -1185,11 +1443,15 @@ func (r *Repository) ConsumeOAuthCode(ctx context.Context, codeHash string) (*mo
 }
 
 func (r *Repository) CreateOAuthRefreshToken(ctx context.Context, rt *model.OAuthRefreshToken) error {
+	authTime := rt.AuthTime
+	if authTime.IsZero() {
+		authTime = time.Now()
+	}
 	return r.pool.QueryRow(ctx, `
-		INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, max_role, expires_at)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, max_role, scope, auth_time, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING id, created_at`,
-		rt.TokenHash, rt.ClientID, rt.UserID, rt.MaxRole, rt.ExpiresAt,
+		rt.TokenHash, rt.ClientID, rt.UserID, rt.MaxRole, rt.Scope, authTime, rt.ExpiresAt,
 	).Scan(&rt.ID, &rt.CreatedAt)
 }
 
@@ -1199,16 +1461,35 @@ func (r *Repository) ConsumeOAuthRefreshToken(ctx context.Context, tokenHash str
 		UPDATE oauth_refresh_tokens
 		SET revoked_at = NOW()
 		WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()
-		RETURNING id, token_hash, client_id, user_id, max_role, expires_at, revoked_at, created_at`,
+		RETURNING id, token_hash, client_id, user_id, max_role, scope, auth_time, expires_at, revoked_at, created_at`,
 		tokenHash,
 	).Scan(
-		&rt.ID, &rt.TokenHash, &rt.ClientID, &rt.UserID, &rt.MaxRole,
+		&rt.ID, &rt.TokenHash, &rt.ClientID, &rt.UserID, &rt.MaxRole, &rt.Scope, &rt.AuthTime,
 		&rt.ExpiresAt, &rt.RevokedAt, &rt.CreatedAt,
 	)
 	if err != nil {
 		return nil, mapErr(err)
 	}
 	return rt, nil
+}
+
+func (r *Repository) RevokeOAuthRefreshTokenByHash(ctx context.Context, tokenHash, clientID string) error {
+	if clientID != "" {
+		_, err := r.pool.Exec(ctx, `
+			UPDATE oauth_refresh_tokens
+			SET revoked_at = NOW()
+			WHERE token_hash = $1 AND client_id = $2 AND revoked_at IS NULL`,
+			tokenHash, clientID,
+		)
+		return err
+	}
+	_, err := r.pool.Exec(ctx, `
+		UPDATE oauth_refresh_tokens
+		SET revoked_at = NOW()
+		WHERE token_hash = $1 AND revoked_at IS NULL`,
+		tokenHash,
+	)
+	return err
 }
 
 func (r *Repository) RevokeAllUserOAuthRefreshTokens(ctx context.Context, userID uuid.UUID) error {
@@ -1218,6 +1499,7 @@ func (r *Repository) RevokeAllUserOAuthRefreshTokens(ctx context.Context, userID
 
 func (r *Repository) CleanupExpiredOAuthRecords(ctx context.Context) error {
 	_, _ = r.pool.Exec(ctx, `DELETE FROM oauth_codes WHERE expires_at < NOW() - INTERVAL '1 hour' OR used_at IS NOT NULL`)
+	_, _ = r.pool.Exec(ctx, `DELETE FROM oidc_access_tokens WHERE expires_at < NOW() - INTERVAL '1 hour' OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '24 hours')`)
 	_, err := r.pool.Exec(ctx, `DELETE FROM oauth_refresh_tokens WHERE expires_at < NOW() - INTERVAL '1 hour' OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '24 hours')`)
 	return err
 }

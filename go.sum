@@ -1,3 +1,15 @@
+github.com/bkcarlos/goparts/apperror v0.1.0 h1:JpCYWNeD+fwvm30XSSCWuvyeFLEiZXTNrNR/YBv8FEM=
+github.com/bkcarlos/goparts/apperror v0.1.0/go.mod h1:sviL1aaXWzxX+h+vzsVXztjNsu26bLiMgFELkYzvjkU=
+github.com/bkcarlos/goparts/cache v0.1.0 h1:aDedPhc5FC1WXODS+8XAOUajbIsCFyIXxYAhj0T2Ao4=
+github.com/bkcarlos/goparts/cache v0.1.0/go.mod h1:HUpRhsT16GvaRIn74Kv3EJyv4EVyfvB8xeJSDf9lZig=
+github.com/bkcarlos/goparts/config v0.1.0 h1:4g0AIR4AGOJzioDFNapqftnRqjsm/tt2WQt2wOcEjVg=
+github.com/bkcarlos/goparts/config v0.1.0/go.mod h1:Qi2VcpAEVFZKZLMJsJxYI633apoL4O4UelWzEcMTbdI=
+github.com/bkcarlos/goparts/lifecycle v0.1.0 h1:iYZ0DhepJP9j5h41nkLshqBSgRHeOVy4djCspiV591A=
+github.com/bkcarlos/goparts/lifecycle v0.1.0/go.mod h1:j3FsZtsH3iEq+lneupSu4S50cP54MrVpDeqV6k5p4S4=
+github.com/bkcarlos/goparts/logger v0.1.0 h1:RcGeBpQekrYnBhkjerlEWf79aCgKYvCXihYgeVxHnQM=
+github.com/bkcarlos/goparts/logger v0.1.0/go.mod h1:d1zp1iuYjjRvbWY06BKlAIdU1soU6jzOXQ82ULB4PB4=
+github.com/bkcarlos/goparts/middleware v0.1.0 h1:6HcEfLfQ7nr18FQ7w1CBemzuQ4H0BEXdwnDxyOACFBk=
+github.com/bkcarlos/goparts/middleware v0.1.0/go.mod h1:SC06PALlVxiHx+RBoK8F1TZxsX31f9J2m2h87U1Pas8=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
@@ -21,8 +33,6 @@ github.com/mattn/go-isatty v0.0.20 h1:xfD0iDuEKnDkl03q4limB+vH+GxLEtL/jb4xVJSWWE
 github.com/mattn/go-isatty v0.0.20/go.mod h1:W+V8PltTTMOvKvAeJH7IuucS94S2C6jfK/D7dTCTo3Y=
 github.com/mfridman/interpolate v0.0.2 h1:pnuTK7MQIxxFz1Gr+rjSIx9u7qVjf5VOoM/u6BbAxPY=
 github.com/mfridman/interpolate v0.0.2/go.mod h1:p+7uk6oE07mpE/Ik1b8EckO0O4ZXiGAfshKBWLUM9Xg=
-github.com/mfridman/interpolate v0.2.0 h1:HM9ID8p6CUxoMJX+fECOtGQ2Mu7TW/GIMPyu48nnvUg=
-github.com/mfridman/interpolate v0.2.0/go.mod h1:8SfDy95IaPNnIokZh9mvIppmc3fGl8fx+Gu7uusuO9Q=
 github.com/ncruces/go-strftime v0.1.9 h1:bY0MQC28UADQmHmaF5dgpLmImcShSi2kHU9XLdhx/f4=
 github.com/ncruces/go-strftime v0.1.9/go.mod h1:Fwc5htZGVVkseilnfgOVb9mKy6w1naJmn9CehxcKcls=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
@@ -40,6 +50,8 @@ github.com/stretchr/testify v1.10.0 h1:Xv5erBjTwe/5IxqUQTdXv5kgmIvbHo3QQyRwhJsOf
 github.com/stretchr/testify v1.10.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=
 go.uber.org/multierr v1.11.0 h1:blXXJkSxSSfBVBlC76pxqeO+LN3aDfLQo+309xJstO0=
 go.uber.org/multierr v1.11.0/go.mod h1:20+QtiLqy0Nd6FdQB9TLXag12DsQkrbs3htMFfDN80Y=
+go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
+go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
 golang.org/x/crypto v0.36.0 h1:AnAEvhDddvBdpY+uR+MyHmuZzzNqXSe/GvuDeob5L34=
 golang.org/x/crypto v0.36.0/go.mod h1:Y4J0ReaxCR1IMaabaSMugxJES1EpwhBHhv2bDHklZvc=
 golang.org/x/sync v0.12.0 h1:MHc5BpPuC30uJk597Ri8TV3CNZcTLu6B6z4lJy+g6Jw=

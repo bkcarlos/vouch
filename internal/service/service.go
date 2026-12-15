@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/rsa"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bkcarlos/goparts/apperror"
+	gpcache "github.com/bkcarlos/goparts/cache"
 	"github.com/google/uuid"
 
 	"vouch/internal/config"
@@ -20,21 +24,32 @@ import (
 )
 
 var (
-	ErrInvalidCredentials = errors.New("invalid credentials")
-	ErrUserDisabled       = errors.New("user disabled")
-	ErrRateLimited        = errors.New("too many failed login attempts")
-	ErrValidation         = errors.New("validation error")
-	ErrForbiddenAction    = errors.New("forbidden action")
-	ErrNoMCPPermission    = errors.New("no MCP permission")
-	ErrInvalidMCPToken    = errors.New("invalid or expired MCP token")
+	ErrInvalidCredentials = apperror.New("INVALID_CREDENTIALS", "用户名或密码错误")
+	ErrUserDisabled       = apperror.New("USER_DISABLED", "账号已被禁用")
+	ErrRateLimited        = apperror.New("RATE_LIMITED", "登录尝试过于频繁，请稍后再试")
+	ErrValidation         = apperror.New("VALIDATION_ERROR", "参数校验失败")
+	ErrForbiddenAction    = apperror.New("FORBIDDEN", "禁止执行该操作")
+	ErrNoMCPPermission    = apperror.New("NO_MCP_PERMISSION", "当前账号未获得 vouch-mcp 调用权限")
+	ErrNoAppPermission    = apperror.New("NO_APP_PERMISSION", "当前账号无权访问该应用")
+	ErrInvalidMCPToken    = apperror.New("INVALID_MCP_TOKEN", "MCP Token 无效或已过期")
 
 	usernameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{2,64}$`)
 	appCodeRe  = regexp.MustCompile(`^[a-zA-Z0-9._-]{2,64}$`)
+	clientIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{2,64}$`)
 )
+
+func validationErr(format string, args ...any) error {
+	return apperror.New(ErrValidation.Code(), fmt.Sprintf(format, args...))
+}
+
+func forbiddenErr(format string, args ...any) error {
+	return apperror.New(ErrForbiddenAction.Code(), fmt.Sprintf(format, args...))
+}
 
 const (
 	sessionTouchInterval = 5 * time.Minute
 	appCacheTTL          = 10 * time.Second
+	appCacheKey          = "apps:all"
 )
 
 type Service struct {
@@ -45,18 +60,25 @@ type Service struct {
 	ipLimiter   *security.SlidingWindowLimiter
 	userLimiter *security.SlidingWindowLimiter
 
-	appCacheMu  sync.RWMutex
-	cachedApps  []model.App
-	appsFetched time.Time
+	appCache *gpcache.Loader
+
+	oidcMu           sync.RWMutex
+	oidcSigningKey   *security.OIDCKeyPair
+	oidcPublicKeys   map[string]*rsa.PublicKey
+	oidcJWKS         []security.JWK
+	oidcKeyMeta      []OIDCSigningKeySummary
+	oidcKeysLoadedAt time.Time
 }
 
 func New(cfg *config.Config, repo *repository.Repository, logger *slog.Logger) *Service {
+	appStore, _ := gpcache.NewMemory(8)
 	return &Service{
 		cfg:         cfg,
 		repo:        repo,
 		logger:      logger,
 		ipLimiter:   security.NewSlidingWindowLimiter(25, 10*time.Minute),
 		userLimiter: security.NewSlidingWindowLimiter(8, 10*time.Minute),
+		appCache:    &gpcache.Loader{Store: appStore},
 	}
 }
 
@@ -151,31 +173,31 @@ func (s *Service) StartBackgroundJobs(ctx context.Context) {
 // ---------- App Cache ----------
 
 func (s *Service) getCachedApps(ctx context.Context) ([]model.App, error) {
-	s.appCacheMu.RLock()
-	if time.Since(s.appsFetched) < appCacheTTL && s.cachedApps != nil {
-		apps := s.cachedApps
-		s.appCacheMu.RUnlock()
-		return apps, nil
+	if s.appCache == nil || s.appCache.Store == nil {
+		return s.repo.ListApps(ctx)
 	}
-	s.appCacheMu.RUnlock()
-
-	apps, err := s.repo.ListApps(ctx)
+	raw, err := s.appCache.LoadOrFetch(ctx, appCacheKey, appCacheTTL, func(fetchCtx context.Context) ([]byte, error) {
+		apps, err := s.repo.ListApps(fetchCtx)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(apps)
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	s.appCacheMu.Lock()
-	s.cachedApps = apps
-	s.appsFetched = time.Now()
-	s.appCacheMu.Unlock()
+	var apps []model.App
+	if err := json.Unmarshal(raw, &apps); err != nil {
+		_ = s.appCache.Store.Delete(ctx, appCacheKey)
+		return s.repo.ListApps(ctx)
+	}
 	return apps, nil
 }
 
 func (s *Service) invalidateAppCache() {
-	s.appCacheMu.Lock()
-	s.cachedApps = nil
-	s.appsFetched = time.Time{}
-	s.appCacheMu.Unlock()
+	if s.appCache != nil && s.appCache.Store != nil {
+		_ = s.appCache.Store.Delete(context.Background(), appCacheKey)
+	}
 }
 
 // ---------- Auth & Self-Service ----------
@@ -328,7 +350,7 @@ func (s *Service) Logout(ctx context.Context, swu *model.SessionWithUser, ip, ua
 
 func (s *Service) ChangeOwnPassword(ctx context.Context, swu *model.SessionWithUser, currentPassword, newPassword, ip, ua string) error {
 	if len(newPassword) < 8 {
-		return fmt.Errorf("%w: 新密码长度不能少于 8 位", ErrValidation)
+		return validationErr("新密码长度不能少于 8 位")
 	}
 	ok, err := security.VerifyPassword(currentPassword, swu.User.PasswordHash)
 	if err != nil || !ok {
@@ -529,10 +551,10 @@ func (s *Service) AdminCreateUser(ctx context.Context, actor *model.User, in Cre
 	in.Email = strings.TrimSpace(in.Email)
 	in.DisplayName = strings.TrimSpace(in.DisplayName)
 	if !usernameRe.MatchString(in.Username) {
-		return nil, fmt.Errorf("%w: 用户名须为 2-64 位字母、数字或 ._-", ErrValidation)
+		return nil, validationErr("用户名须为 2-64 位字母、数字或 ._-")
 	}
 	if len(in.Password) < 8 {
-		return nil, fmt.Errorf("%w: 密码长度不能少于 8 位", ErrValidation)
+		return nil, validationErr("密码长度不能少于 8 位")
 	}
 	if in.DisplayName == "" {
 		in.DisplayName = in.Username
@@ -581,7 +603,7 @@ func (s *Service) AdminUpdateUser(ctx context.Context, actor *model.User, target
 		return nil, err
 	}
 	if in.Status != model.UserStatusActive && in.Status != model.UserStatusDisabled {
-		return nil, fmt.Errorf("%w: 无效的用户状态", ErrValidation)
+		return nil, validationErr("无效的用户状态")
 	}
 
 	willBeSuperAdmin := target.IsSuperAdmin()
@@ -602,7 +624,7 @@ func (s *Service) AdminUpdateUser(ctx context.Context, actor *model.User, target
 			return nil, err
 		}
 		if count <= 1 {
-			return nil, fmt.Errorf("%w: 不能禁用或降级最后一个活跃的超级管理员", ErrForbiddenAction)
+			return nil, forbiddenErr("不能禁用或降级最后一个活跃的超级管理员")
 		}
 	}
 
@@ -628,6 +650,7 @@ func (s *Service) AdminUpdateUser(ctx context.Context, actor *model.User, target
 		_ = s.repo.RevokeAllUserSessions(ctx, target.ID, nil)
 		_ = s.repo.RevokeAllUserMCPTokens(ctx, target.ID)
 		_ = s.repo.RevokeAllUserOAuthRefreshTokens(ctx, target.ID)
+		_ = s.repo.RevokeAllUserOIDCAccessTokens(ctx, target.ID)
 	}
 	actorID, actorName := actorInfo(actor)
 	s.recordAudit(ctx, actorID, actorName, "user.update", "user", target.ID.String(), ip, ua, map[string]any{
@@ -639,7 +662,7 @@ func (s *Service) AdminUpdateUser(ctx context.Context, actor *model.User, target
 
 func (s *Service) AdminResetPassword(ctx context.Context, actor *model.User, targetID uuid.UUID, newPassword, ip, ua string) error {
 	if len(newPassword) < 8 {
-		return fmt.Errorf("%w: 新密码长度不能少于 8 位", ErrValidation)
+		return validationErr("新密码长度不能少于 8 位")
 	}
 	hash, err := security.HashPassword(newPassword)
 	if err != nil {
@@ -651,6 +674,7 @@ func (s *Service) AdminResetPassword(ctx context.Context, actor *model.User, tar
 	_ = s.repo.RevokeAllUserSessions(ctx, targetID, nil)
 	_ = s.repo.RevokeAllUserMCPTokens(ctx, targetID)
 	_ = s.repo.RevokeAllUserOAuthRefreshTokens(ctx, targetID)
+	_ = s.repo.RevokeAllUserOIDCAccessTokens(ctx, targetID)
 	actorID, actorName := actorInfo(actor)
 	s.recordAudit(ctx, actorID, actorName, "user.reset_password", "user", targetID.String(), ip, ua, nil)
 	return nil
@@ -658,7 +682,7 @@ func (s *Service) AdminResetPassword(ctx context.Context, actor *model.User, tar
 
 func (s *Service) AdminDeleteUser(ctx context.Context, actor *model.User, targetID uuid.UUID, ip, ua string) error {
 	if actor != nil && actor.ID == targetID {
-		return fmt.Errorf("%w: 不能删除当前登录账号", ErrForbiddenAction)
+		return forbiddenErr("不能删除当前登录账号")
 	}
 	target, err := s.repo.GetUserByID(ctx, targetID)
 	if err != nil {
@@ -670,7 +694,7 @@ func (s *Service) AdminDeleteUser(ctx context.Context, actor *model.User, target
 			return err
 		}
 		if count <= 1 {
-			return fmt.Errorf("%w: 不能删除最后一个超级管理员", ErrForbiddenAction)
+			return forbiddenErr("不能删除最后一个超级管理员")
 		}
 	}
 	if err := s.repo.DeleteUser(ctx, targetID); err != nil {
@@ -682,6 +706,21 @@ func (s *Service) AdminDeleteUser(ctx context.Context, actor *model.User, target
 }
 
 // ---------- Apps Admin ----------
+
+type AppOIDCInput struct {
+	Enabled                 bool
+	ClientID                string
+	RedirectURIs            []string
+	PostLogoutRedirectURIs  []string
+	AllowedScopes           []string
+	GrantTypes              []string
+	TokenEndpointAuthMethod string
+	RequirePKCE             bool
+	SkipConsent             bool
+	IDTokenTTLSeconds       int
+	AccessTokenTTLSeconds   int
+	RefreshTokenTTLSeconds  int
+}
 
 type AppInput struct {
 	Code            string
@@ -696,9 +735,10 @@ type AppInput struct {
 	ShowInPortal    bool
 	Enabled         bool
 	SortOrder       int
+	OIDC            *AppOIDCInput
 }
 
-func normalizeAppInput(in *AppInput) error {
+func normalizeAppInput(in *AppInput, keepExistingOIDC bool) error {
 	in.Code = strings.TrimSpace(in.Code)
 	in.Name = strings.TrimSpace(in.Name)
 	in.Description = strings.TrimSpace(in.Description)
@@ -709,19 +749,21 @@ func normalizeAppInput(in *AppInput) error {
 	in.IconURL = strings.TrimSpace(in.IconURL)
 
 	if !appCodeRe.MatchString(in.Code) {
-		return fmt.Errorf("%w: 应用标识 code 须为 2-64 位字母、数字或 ._-", ErrValidation)
+		return validationErr("应用标识 code 须为 2-64 位字母、数字或 ._-")
 	}
 	if in.Name == "" {
-		return fmt.Errorf("%w: 应用名称不能为空", ErrValidation)
+		return validationErr("应用名称不能为空")
 	}
-	if in.MatchHost == "" {
-		return fmt.Errorf("%w: 匹配域名 match_host 不能为空", ErrValidation)
+
+	oidcEnabled := (in.OIDC != nil && in.OIDC.Enabled) || (in.OIDC == nil && keepExistingOIDC)
+	if in.MatchHost == "" && !oidcEnabled {
+		return validationErr("请至少配置一种接入方式：填写 Forward Auth 匹配域名，或启用 OIDC 单点登录")
 	}
 	if in.MatchPathPrefix == "" {
 		in.MatchPathPrefix = "/"
 	}
 	if !strings.HasPrefix(in.MatchPathPrefix, "/") {
-		return fmt.Errorf("%w: 路径前缀必须以 / 开头", ErrValidation)
+		return validationErr("路径前缀必须以 / 开头")
 	}
 	if in.MatchPathPrefix != "/" {
 		in.MatchPathPrefix = strings.TrimRight(in.MatchPathPrefix, "/")
@@ -730,10 +772,15 @@ func normalizeAppInput(in *AppInput) error {
 		in.AccessMode = model.AccessModeRestricted
 	}
 	if in.AccessMode != model.AccessModeRestricted && in.AccessMode != model.AccessModeAuthenticated && in.AccessMode != model.AccessModePublic {
-		return fmt.Errorf("%w: 无效的 access_mode", ErrValidation)
+		return validationErr("无效的 access_mode")
 	}
 	if in.DefaultRole == "" {
 		in.DefaultRole = "user"
+	}
+	if in.OIDC != nil && in.OIDC.Enabled {
+		if err := normalizeAppOIDCInput(in.Code, in.OIDC); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -743,7 +790,7 @@ func (s *Service) AdminListApps(ctx context.Context) ([]model.App, error) {
 }
 
 func (s *Service) AdminCreateApp(ctx context.Context, actor *model.User, in AppInput, ip, ua string) (*model.App, error) {
-	if err := normalizeAppInput(&in); err != nil {
+	if err := normalizeAppInput(&in, false); err != nil {
 		return nil, err
 	}
 	a := &model.App{
@@ -763,9 +810,30 @@ func (s *Service) AdminCreateApp(ctx context.Context, actor *model.User, in AppI
 	if err := s.repo.CreateApp(ctx, a); err != nil {
 		return nil, err
 	}
+
+	var generatedSecret string
+	if in.OIDC != nil && in.OIDC.Enabled {
+		secret, err := s.upsertAppOIDCClient(ctx, a, in.OIDC)
+		if err != nil {
+			_ = s.repo.DeleteApp(ctx, a.ID)
+			return nil, err
+		}
+		generatedSecret = secret
+	}
+
+	if loaded, err := s.repo.GetAppByID(ctx, a.ID); err == nil {
+		a = loaded
+	}
+	a.OIDCClientSecret = generatedSecret
+
 	s.invalidateAppCache()
 	actorID, actorName := actorInfo(actor)
-	s.recordAudit(ctx, actorID, actorName, "app.create", "app", a.ID.String(), ip, ua, map[string]any{"code": a.Code, "match_host": a.MatchHost, "match_path_prefix": a.MatchPathPrefix})
+	s.recordAudit(ctx, actorID, actorName, "app.create", "app", a.ID.String(), ip, ua, map[string]any{
+		"code":              a.Code,
+		"match_host":        a.MatchHost,
+		"match_path_prefix": a.MatchPathPrefix,
+		"oidc_enabled":      a.OIDC != nil,
+	})
 	return a, nil
 }
 
@@ -778,11 +846,11 @@ func (s *Service) AdminGetAppByCode(ctx context.Context, code string) (*model.Ap
 }
 
 func (s *Service) AdminUpdateApp(ctx context.Context, actor *model.User, id uuid.UUID, in AppInput, ip, ua string) (*model.App, error) {
-	if err := normalizeAppInput(&in); err != nil {
-		return nil, err
-	}
 	existing, err := s.repo.GetAppByID(ctx, id)
 	if err != nil {
+		return nil, err
+	}
+	if err := normalizeAppInput(&in, existing.OIDC != nil); err != nil {
 		return nil, err
 	}
 	existing.Code = in.Code
@@ -801,9 +869,39 @@ func (s *Service) AdminUpdateApp(ctx context.Context, actor *model.User, id uuid
 	if err := s.repo.UpdateApp(ctx, existing); err != nil {
 		return nil, err
 	}
+
+	var generatedSecret string
+	if in.OIDC != nil {
+		if in.OIDC.Enabled {
+			secret, err := s.upsertAppOIDCClient(ctx, existing, in.OIDC)
+			if err != nil {
+				return nil, err
+			}
+			generatedSecret = secret
+		} else {
+			if err := s.repo.DeleteOIDCClientByAppID(ctx, existing.ID); err != nil {
+				return nil, err
+			}
+		}
+	} else if existing.OIDC != nil {
+		// Legacy caller (e.g. MCP update_app) did not pass oidc config: keep OIDC client and sync name/enabled.
+		if err := s.syncAppOIDCClientMetadata(ctx, existing); err != nil {
+			return nil, err
+		}
+	}
+
+	if loaded, err := s.repo.GetAppByID(ctx, existing.ID); err == nil {
+		existing = loaded
+	}
+	existing.OIDCClientSecret = generatedSecret
+
 	s.invalidateAppCache()
 	actorID, actorName := actorInfo(actor)
-	s.recordAudit(ctx, actorID, actorName, "app.update", "app", existing.ID.String(), ip, ua, map[string]any{"code": existing.Code, "enabled": existing.Enabled})
+	s.recordAudit(ctx, actorID, actorName, "app.update", "app", existing.ID.String(), ip, ua, map[string]any{
+		"code":         existing.Code,
+		"enabled":      existing.Enabled,
+		"oidc_enabled": existing.OIDC != nil,
+	})
 	return existing, nil
 }
 
@@ -833,7 +931,7 @@ func (s *Service) AdminUpsertGrant(ctx context.Context, actor *model.User, userI
 		role = "user"
 	}
 	if len(role) > 64 {
-		return nil, fmt.Errorf("%w: 角色名过长", ErrValidation)
+		return nil, validationErr("角色名过长")
 	}
 	g, err := s.repo.UpsertGrant(ctx, userID, appID, role)
 	if err != nil {
@@ -888,6 +986,8 @@ func (s *Service) AdminRevokeAllUserSessions(ctx context.Context, actor *model.U
 	if err := s.repo.RevokeAllUserSessions(ctx, userID, nil); err != nil {
 		return err
 	}
+	_ = s.repo.RevokeAllUserOIDCAccessTokens(ctx, userID)
+	_ = s.repo.RevokeAllUserOAuthRefreshTokens(ctx, userID)
 	actorID, actorName := actorInfo(actor)
 	s.recordAudit(ctx, actorID, actorName, "session.revoke_user", "user", userID.String(), ip, ua, nil)
 	return nil
@@ -1076,7 +1176,7 @@ func (s *Service) issueMCPTokenForVerifiedUser(ctx context.Context, user *model.
 	if strings.TrimSpace(requestedRole) != "" {
 		norm := NormalizeMCPRole(requestedRole)
 		if norm == "" {
-			return nil, fmt.Errorf("%w: 无效的 MCP 角色（支持 auditor / operator / admin）", ErrValidation)
+			return nil, validationErr("无效的 MCP 角色（支持 auditor / operator / admin）")
 		}
 		effectiveRole = MinMCPRole(grantedRole, norm)
 	}

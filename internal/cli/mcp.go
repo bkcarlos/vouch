@@ -5,8 +5,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
+
+	gplogger "github.com/bkcarlos/goparts/logger"
 
 	"vouch/internal/config"
 	"vouch/internal/database"
@@ -31,8 +32,11 @@ func RunMCPCommand(ctx context.Context, args []string) error {
 		return fmt.Errorf("加载配置失败: %w（可通过 --env 指定配置文件，或设置 VOUCH_DATABASE_URL）", err)
 	}
 
-	// Stdio MCP reserves stdout exclusively for JSON-RPC messages; write logs to stderr only.
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	// Stdio MCP reserves stdout exclusively for JSON-RPC messages; silence logger output.
+	logger, err := gplogger.New(gplogger.Config{Format: "text", Writer: io.Discard})
+	if err != nil {
+		return fmt.Errorf("初始化日志器失败: %w", err)
+	}
 	pool, err := database.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("连接 PostgreSQL 失败: %w", err)

@@ -21,6 +21,13 @@ const (
 	MCPRoleAdmin    = "admin"
 
 	SystemRoleSuperAdmin = "super_admin"
+
+	OAuthClientTypeMCP  = "mcp"
+	OAuthClientTypeOIDC = "oidc"
+
+	OAuthAuthMethodNone              = "none"
+	OAuthAuthMethodClientSecretBasic = "client_secret_basic"
+	OAuthAuthMethodClientSecretPost  = "client_secret_post"
 )
 
 type User struct {
@@ -91,22 +98,39 @@ type RoleDetail struct {
 	MemberCount int            `json:"member_count"`
 }
 
+type AppOIDCConfig struct {
+	ClientID                string   `json:"client_id"`
+	ClientSecretPrefix      string   `json:"client_secret_prefix"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	PostLogoutRedirectURIs  []string `json:"post_logout_redirect_uris"`
+	AllowedScopes           []string `json:"allowed_scopes"`
+	GrantTypes              []string `json:"grant_types"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+	RequirePKCE             bool     `json:"require_pkce"`
+	SkipConsent             bool     `json:"skip_consent"`
+	IDTokenTTLSeconds       int      `json:"id_token_ttl_seconds"`
+	AccessTokenTTLSeconds   int      `json:"access_token_ttl_seconds"`
+	RefreshTokenTTLSeconds  int      `json:"refresh_token_ttl_seconds"`
+}
+
 type App struct {
-	ID              uuid.UUID `json:"id"`
-	Code            string    `json:"code"`
-	Name            string    `json:"name"`
-	Description     string    `json:"description"`
-	MatchHost       string    `json:"match_host"`
-	MatchPathPrefix string    `json:"match_path_prefix"`
-	AccessMode      string    `json:"access_mode"`
-	DefaultRole     string    `json:"default_role"`
-	HomeURL         string    `json:"home_url"`
-	IconURL         string    `json:"icon_url"`
-	ShowInPortal    bool      `json:"show_in_portal"`
-	Enabled         bool      `json:"enabled"`
-	SortOrder       int       `json:"sort_order"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID               uuid.UUID      `json:"id"`
+	Code             string         `json:"code"`
+	Name             string         `json:"name"`
+	Description      string         `json:"description"`
+	MatchHost        string         `json:"match_host"`
+	MatchPathPrefix  string         `json:"match_path_prefix"`
+	AccessMode       string         `json:"access_mode"`
+	DefaultRole      string         `json:"default_role"`
+	HomeURL          string         `json:"home_url"`
+	IconURL          string         `json:"icon_url"`
+	ShowInPortal     bool           `json:"show_in_portal"`
+	Enabled          bool           `json:"enabled"`
+	SortOrder        int            `json:"sort_order"`
+	OIDC             *AppOIDCConfig `json:"oidc,omitempty"`
+	OIDCClientSecret string         `json:"oidc_client_secret,omitempty"`
+	CreatedAt        time.Time      `json:"created_at"`
+	UpdatedAt        time.Time      `json:"updated_at"`
 }
 
 type Grant struct {
@@ -249,11 +273,31 @@ type MCPAuthContext struct {
 }
 
 type OAuthClient struct {
-	ClientID                string    `json:"client_id"`
-	ClientName              string    `json:"client_name"`
-	RedirectURIs            []string  `json:"redirect_uris"`
-	TokenEndpointAuthMethod string    `json:"token_endpoint_auth_method"`
-	CreatedAt               time.Time `json:"created_at"`
+	ClientID                string     `json:"client_id"`
+	ClientType              string     `json:"client_type"`
+	ClientName              string     `json:"client_name"`
+	ClientSecretHash        string     `json:"-"`
+	ClientSecretPrefix      string     `json:"client_secret_prefix"`
+	AppID                   *uuid.UUID `json:"app_id"`
+	AppCode                 string     `json:"app_code,omitempty"`
+	AppName                 string     `json:"app_name,omitempty"`
+	RedirectURIs            []string   `json:"redirect_uris"`
+	PostLogoutRedirectURIs  []string   `json:"post_logout_redirect_uris"`
+	AllowedScopes           []string   `json:"allowed_scopes"`
+	GrantTypes              []string   `json:"grant_types"`
+	TokenEndpointAuthMethod string     `json:"token_endpoint_auth_method"`
+	RequirePKCE             bool       `json:"require_pkce"`
+	SkipConsent             bool       `json:"skip_consent"`
+	Enabled                 bool       `json:"enabled"`
+	IDTokenTTLSeconds       int        `json:"id_token_ttl_seconds"`
+	AccessTokenTTLSeconds   int        `json:"access_token_ttl_seconds"`
+	RefreshTokenTTLSeconds  int        `json:"refresh_token_ttl_seconds"`
+	CreatedAt               time.Time  `json:"created_at"`
+	UpdatedAt               time.Time  `json:"updated_at"`
+}
+
+func (c *OAuthClient) IsConfidential() bool {
+	return c != nil && c.TokenEndpointAuthMethod != OAuthAuthMethodNone
 }
 
 type OAuthCode struct {
@@ -265,6 +309,9 @@ type OAuthCode struct {
 	CodeChallenge       string     `json:"-"`
 	CodeChallengeMethod string     `json:"-"`
 	MaxRole             string     `json:"max_role"`
+	Scope               string     `json:"scope"`
+	Nonce               string     `json:"nonce"`
+	AuthTime            time.Time  `json:"auth_time"`
 	Resource            string     `json:"resource"`
 	ExpiresAt           time.Time  `json:"expires_at"`
 	UsedAt              *time.Time `json:"used_at,omitempty"`
@@ -277,7 +324,35 @@ type OAuthRefreshToken struct {
 	ClientID  string     `json:"client_id"`
 	UserID    uuid.UUID  `json:"user_id"`
 	MaxRole   string     `json:"max_role"`
+	Scope     string     `json:"scope"`
+	AuthTime  time.Time  `json:"auth_time"`
 	ExpiresAt time.Time  `json:"expires_at"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`
+}
+
+type OIDCSigningKey struct {
+	ID            uuid.UUID `json:"id"`
+	KID           string    `json:"kid"`
+	Algorithm     string    `json:"algorithm"`
+	PrivateKeyPEM string    `json:"-"`
+	PublicKeyPEM  string    `json:"-"`
+	IsActive      bool      `json:"is_active"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+type OIDCAccessToken struct {
+	ID        uuid.UUID  `json:"id"`
+	TokenHash string     `json:"-"`
+	ClientID  string     `json:"client_id"`
+	UserID    uuid.UUID  `json:"user_id"`
+	Scope     string     `json:"scope"`
+	ExpiresAt time.Time  `json:"expires_at"`
+	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+type OIDCAccessTokenWithUser struct {
+	Token OIDCAccessToken
+	User  User
 }

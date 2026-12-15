@@ -2,21 +2,45 @@
 import { onMounted, ref } from 'vue'
 import AppLayout from '../../components/AppLayout.vue'
 import ModalDialog from '../../components/ModalDialog.vue'
-import { api, ApiError, type AppItem } from '../../api/client'
+import {
+  api,
+  ApiError,
+  type AppItem,
+  type AppPayload,
+  type OIDCProviderInfo,
+} from '../../api/client'
 
 const apps = ref<AppItem[]>([])
+const oidcInfo = ref<OIDCProviderInfo | null>(null)
+const showOIDCEndpoints = ref(false)
 const loading = ref(true)
 const error = ref('')
+const copiedKey = ref('')
 
 const modalOpen = ref(false)
 const editing = ref<AppItem | null>(null)
 const formError = ref('')
 const saving = ref(false)
 
+const secretModalOpen = ref(false)
+const revealedAppName = ref('')
+const revealedClientID = ref('')
+const revealedSecret = ref('')
+
+const allScopes = [
+  { name: 'openid', label: 'openid（必须）' },
+  { name: 'profile', label: 'profile（用户名/显示名）' },
+  { name: 'email', label: 'email（邮箱）' },
+  { name: 'roles', label: 'roles（全局与应用角色）' },
+  { name: 'groups', label: 'groups（兼容 Grafana/ArgoCD）' },
+  { name: 'offline_access', label: 'offline_access（Refresh Token）' },
+]
+
 const defaultForm = () => ({
   code: '',
   name: '',
   description: '',
+  enable_forward_auth: true,
   match_host: '',
   match_path_prefix: '/',
   access_mode: 'restricted' as 'restricted' | 'authenticated' | 'public',
@@ -26,6 +50,19 @@ const defaultForm = () => ({
   show_in_portal: true,
   enabled: true,
   sort_order: 100,
+
+  enable_oidc: false,
+  oidc_client_id: '',
+  oidc_auth_method: 'client_secret_basic' as 'client_secret_basic' | 'client_secret_post' | 'none',
+  oidc_redirect_uris_text: '',
+  oidc_logout_uris_text: '',
+  oidc_allowed_scopes: ['openid', 'profile', 'email', 'roles', 'groups', 'offline_access'] as string[],
+  oidc_enable_refresh: true,
+  oidc_require_pkce: false,
+  oidc_skip_consent: true,
+  oidc_id_token_ttl: 3600,
+  oidc_access_token_ttl: 3600,
+  oidc_refresh_token_ttl: 2592000,
 })
 
 const form = ref(defaultForm())
@@ -34,8 +71,14 @@ async function loadApps() {
   loading.value = true
   error.value = ''
   try {
-    const res = await api.adminListApps()
-    apps.value = res.data
+    const [appsRes, infoRes] = await Promise.all([
+      api.adminListApps(),
+      api.adminGetOIDCInfo().catch(() => null),
+    ])
+    apps.value = appsRes.data
+    if (infoRes) {
+      oidcInfo.value = infoRes.data
+    }
   } catch (e) {
     error.value = e instanceof ApiError ? e.message : '加载应用失败'
   } finally {
@@ -44,6 +87,34 @@ async function loadApps() {
 }
 
 onMounted(loadApps)
+
+async function copyText(key: string, val: string) {
+  try {
+    await navigator.clipboard.writeText(val)
+    copiedKey.value = key
+    setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = ''
+    }, 1800)
+  } catch {
+    window.prompt('复制以下内容：', val)
+  }
+}
+
+function splitLines(text: string): string[] {
+  return text
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function toggleScope(scope: string) {
+  const idx = form.value.oidc_allowed_scopes.indexOf(scope)
+  if (idx >= 0) {
+    form.value.oidc_allowed_scopes.splice(idx, 1)
+  } else {
+    form.value.oidc_allowed_scopes.push(scope)
+  }
+}
 
 function openCreate() {
   editing.value = null
@@ -54,12 +125,14 @@ function openCreate() {
 
 function openEdit(a: AppItem) {
   editing.value = a
+  const oidc = a.oidc
   form.value = {
     code: a.code,
     name: a.name,
     description: a.description,
+    enable_forward_auth: Boolean(a.match_host),
     match_host: a.match_host,
-    match_path_prefix: a.match_path_prefix,
+    match_path_prefix: a.match_path_prefix || '/',
     access_mode: a.access_mode,
     default_role: a.default_role,
     home_url: a.home_url,
@@ -67,22 +140,92 @@ function openEdit(a: AppItem) {
     show_in_portal: a.show_in_portal,
     enabled: a.enabled,
     sort_order: a.sort_order,
+
+    enable_oidc: Boolean(oidc),
+    oidc_client_id: oidc?.client_id || '',
+    oidc_auth_method: oidc?.token_endpoint_auth_method || 'client_secret_basic',
+    oidc_redirect_uris_text: (oidc?.redirect_uris || []).join('\n'),
+    oidc_logout_uris_text: (oidc?.post_logout_redirect_uris || []).join('\n'),
+    oidc_allowed_scopes: oidc?.allowed_scopes?.length
+      ? [...oidc.allowed_scopes]
+      : ['openid', 'profile', 'email', 'roles', 'groups', 'offline_access'],
+    oidc_enable_refresh: oidc ? oidc.grant_types.includes('refresh_token') : true,
+    oidc_require_pkce: oidc?.require_pkce ?? false,
+    oidc_skip_consent: oidc?.skip_consent ?? true,
+    oidc_id_token_ttl: oidc?.id_token_ttl_seconds || 3600,
+    oidc_access_token_ttl: oidc?.access_token_ttl_seconds || 3600,
+    oidc_refresh_token_ttl: oidc?.refresh_token_ttl_seconds || 2592000,
   }
   formError.value = ''
   modalOpen.value = true
 }
 
+function showSecretDialog(appName: string, clientId: string, secret: string) {
+  revealedAppName.value = appName
+  revealedClientID.value = clientId
+  revealedSecret.value = secret
+  secretModalOpen.value = true
+}
+
 async function submitForm() {
   formError.value = ''
+  if (!form.value.enable_forward_auth && !form.value.enable_oidc) {
+    formError.value = '请至少启用一种接入方式（Forward Auth 或 OIDC）'
+    return
+  }
+  if (form.value.enable_forward_auth && !form.value.match_host.trim()) {
+    formError.value = '启用 Forward Auth 时必须填写匹配域名（match_host）'
+    return
+  }
+
   saving.value = true
   try {
-    if (editing.value) {
-      await api.adminUpdateApp(editing.value.id, form.value)
-    } else {
-      await api.adminCreateApp(form.value)
+    const grantTypes = ['authorization_code']
+    if (form.value.oidc_enable_refresh) {
+      grantTypes.push('refresh_token')
     }
+
+    const payload: AppPayload = {
+      code: form.value.code.trim(),
+      name: form.value.name.trim(),
+      description: form.value.description,
+      match_host: form.value.enable_forward_auth ? form.value.match_host.trim() : '',
+      match_path_prefix: form.value.enable_forward_auth ? form.value.match_path_prefix.trim() || '/' : '/',
+      access_mode: form.value.access_mode,
+      default_role: form.value.default_role.trim() || 'user',
+      home_url: form.value.home_url.trim(),
+      icon_url: form.value.icon_url.trim(),
+      show_in_portal: form.value.show_in_portal,
+      enabled: form.value.enabled,
+      sort_order: Number(form.value.sort_order) || 100,
+      oidc: form.value.enable_oidc
+        ? {
+            enabled: true,
+            client_id: editing.value?.oidc ? editing.value.oidc.client_id : form.value.oidc_client_id.trim() || undefined,
+            redirect_uris: splitLines(form.value.oidc_redirect_uris_text),
+            post_logout_redirect_uris: splitLines(form.value.oidc_logout_uris_text),
+            allowed_scopes: form.value.oidc_allowed_scopes,
+            grant_types: grantTypes,
+            token_endpoint_auth_method: form.value.oidc_auth_method,
+            require_pkce: form.value.oidc_auth_method === 'none' ? true : form.value.oidc_require_pkce,
+            skip_consent: form.value.oidc_skip_consent,
+            id_token_ttl_seconds: Number(form.value.oidc_id_token_ttl) || 3600,
+            access_token_ttl_seconds: Number(form.value.oidc_access_token_ttl) || 3600,
+            refresh_token_ttl_seconds: Number(form.value.oidc_refresh_token_ttl) || 2592000,
+          }
+        : { enabled: false },
+    }
+
+    const res = editing.value
+      ? await api.adminUpdateApp(editing.value.id, payload)
+      : await api.adminCreateApp(payload)
+
     modalOpen.value = false
     await loadApps()
+
+    if (res.data.oidc_client_secret && res.data.oidc) {
+      showSecretDialog(res.data.name, res.data.oidc.client_id, res.data.oidc_client_secret)
+    }
   } catch (e) {
     formError.value = e instanceof ApiError ? e.message : '保存失败'
   } finally {
@@ -90,8 +233,24 @@ async function submitForm() {
   }
 }
 
+async function rotateSecret(a: AppItem) {
+  if (!a.oidc) return
+  if (!window.confirm(`确认轮换应用 "${a.name}" 的 OIDC Client Secret？旧密钥将立即失效，需同步更新目标应用配置。`)) {
+    return
+  }
+  try {
+    const res = await api.adminRotateAppOIDCSecret(a.id)
+    await loadApps()
+    if (res.data.oidc_client_secret && res.data.oidc) {
+      showSecretDialog(res.data.name, res.data.oidc.client_id, res.data.oidc_client_secret)
+    }
+  } catch (e) {
+    alert(e instanceof ApiError ? e.message : '轮换密钥失败')
+  }
+}
+
 async function deleteApp(a: AppItem) {
-  if (!window.confirm(`确认删除应用 "${a.name}" (${a.code})？关联的用户授权将被一并删除。`)) return
+  if (!window.confirm(`确认删除应用 "${a.name}" (${a.code})？关联的用户授权与 OIDC 配置及令牌将被一并删除。`)) return
   try {
     await api.adminDeleteApp(a.id)
     await loadApps()
@@ -105,6 +264,12 @@ const modeLabel: Record<string, string> = {
   authenticated: '全员登录可访',
   public: '公开访问',
 }
+
+const authMethodShort: Record<string, string> = {
+  client_secret_basic: 'Basic Secret',
+  client_secret_post: 'POST Secret',
+  none: 'Public PKCE',
+}
 </script>
 
 <template>
@@ -112,15 +277,72 @@ const modeLabel: Record<string, string> = {
     <div class="mb-6 flex flex-wrap items-center justify-between gap-4">
       <div>
         <h1 class="text-xl font-semibold text-slate-900">应用配置</h1>
-        <p class="text-sm text-slate-500 mt-1">注册由 Caddy / Nginx Forward Auth 保护的业务系统与匹配规则</p>
+        <p class="text-sm text-slate-500 mt-1">
+          统一管理受 Vouch 保护的业务应用，支持 Forward Auth（网关鉴权）与标准 OIDC 单点登录，共用一套权限与角色体系
+        </p>
       </div>
-      <button
-        type="button"
-        class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium cursor-pointer"
-        @click="openCreate"
-      >
-        + 注册应用
-      </button>
+      <div class="flex items-center gap-2.5">
+        <button
+          v-if="oidcInfo"
+          type="button"
+          class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-medium cursor-pointer"
+          @click="showOIDCEndpoints = !showOIDCEndpoints"
+        >
+          {{ showOIDCEndpoints ? '收起 OIDC 端点' : 'OIDC 接入端点' }}
+        </button>
+        <button
+          type="button"
+          class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium cursor-pointer"
+          @click="openCreate"
+        >
+          + 注册应用
+        </button>
+      </div>
+    </div>
+
+    <!-- Collapsible OIDC Provider Discovery Reference -->
+    <div v-if="oidcInfo && showOIDCEndpoints" class="mb-5 bg-white rounded-xl border border-slate-200 p-5">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <div class="flex items-center gap-2">
+          <h2 class="text-sm font-semibold text-slate-900">OIDC Provider 接入端点</h2>
+          <span class="px-2 py-0.5 text-xs font-mono rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+            RS256
+          </span>
+          <span v-if="oidcInfo.signing_keys.length > 0" class="text-xs text-slate-400 font-mono">
+            kid: {{ oidcInfo.signing_keys[0].kid }}
+          </span>
+        </div>
+        <span class="text-xs text-slate-400">OpenID Connect 1.0 Discovery / JWKS / UserInfo / RP-Initiated Logout</span>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+        <div
+          v-for="item in [
+            { key: 'issuer', label: 'Issuer URL', val: oidcInfo.issuer },
+            { key: 'discovery', label: 'Discovery URL', val: oidcInfo.discovery_url },
+            { key: 'authz', label: 'Authorization Endpoint', val: oidcInfo.authorization_endpoint },
+            { key: 'token', label: 'Token Endpoint', val: oidcInfo.token_endpoint },
+            { key: 'userinfo', label: 'UserInfo Endpoint', val: oidcInfo.userinfo_endpoint },
+            { key: 'jwks', label: 'JWKS URI', val: oidcInfo.jwks_uri },
+            { key: 'logout', label: 'End Session Endpoint', val: oidcInfo.end_session_endpoint },
+            { key: 'revoke', label: 'Revocation Endpoint', val: oidcInfo.revocation_endpoint },
+          ]"
+          :key="item.key"
+          class="flex items-center justify-between gap-2 rounded-lg bg-slate-50 border border-slate-200/80 px-3 py-2"
+        >
+          <div class="min-w-0">
+            <div class="text-[11px] text-slate-500">{{ item.label }}</div>
+            <div class="font-mono text-slate-800 truncate">{{ item.val }}</div>
+          </div>
+          <button
+            type="button"
+            class="shrink-0 px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
+            @click="copyText(item.key, item.val)"
+          >
+            {{ copiedKey === item.key ? '已复制' : '复制' }}
+          </button>
+        </div>
+      </div>
     </div>
 
     <div v-if="error" class="mb-4 rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
@@ -132,7 +354,7 @@ const modeLabel: Record<string, string> = {
         <thead class="bg-slate-50 text-slate-600 border-b border-slate-200">
           <tr>
             <th class="px-4 py-3 font-medium">应用名称 / Code</th>
-            <th class="px-4 py-3 font-medium">匹配规则 (Host + Path)</th>
+            <th class="px-4 py-3 font-medium">接入方式与规则</th>
             <th class="px-4 py-3 font-medium">访问策略</th>
             <th class="px-4 py-3 font-medium">状态</th>
             <th class="px-4 py-3 font-medium text-right">操作</th>
@@ -146,19 +368,58 @@ const modeLabel: Record<string, string> = {
             <td colspan="5" class="px-4 py-8 text-center text-slate-400">暂无已注册应用，点击右上角新增</td>
           </tr>
           <tr v-for="a in apps" :key="a.id" class="hover:bg-slate-50/60">
-            <td class="px-4 py-3">
+            <td class="px-4 py-3 align-top">
               <div class="font-medium text-slate-900">{{ a.name }}</div>
               <div class="text-xs font-mono text-slate-400">{{ a.code }}</div>
             </td>
-            <td class="px-4 py-3 font-mono text-xs text-slate-700">
-              {{ a.match_host }}{{ a.match_path_prefix }}
+
+            <td class="px-4 py-3 align-top space-y-1.5">
+              <div v-if="a.match_host" class="flex flex-wrap items-center gap-1.5">
+                <span class="px-1.5 py-0.5 text-[11px] font-medium rounded bg-slate-100 text-slate-700 border border-slate-200">
+                  Forward Auth
+                </span>
+                <span class="font-mono text-xs text-slate-700">
+                  {{ a.match_host }}{{ a.match_path_prefix }}
+                </span>
+              </div>
+
+              <div v-if="a.oidc" class="flex flex-wrap items-center gap-1.5">
+                <span class="px-1.5 py-0.5 text-[11px] font-medium rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                  OIDC
+                </span>
+                <code class="text-xs font-mono text-slate-700">{{ a.oidc.client_id }}</code>
+                <button
+                  type="button"
+                  class="text-[11px] text-indigo-600 hover:underline cursor-pointer"
+                  @click="copyText('cid_' + a.id, a.oidc.client_id)"
+                >
+                  {{ copiedKey === 'cid_' + a.id ? '已复制' : '复制' }}
+                </button>
+                <span class="text-[11px] text-slate-400">
+                  {{ authMethodShort[a.oidc.token_endpoint_auth_method] || a.oidc.token_endpoint_auth_method }}
+                </span>
+                <span v-if="a.oidc.client_secret_prefix" class="text-[11px] font-mono text-slate-400">
+                  ({{ a.oidc.client_secret_prefix }}•••)
+                </span>
+                <span
+                  v-if="a.oidc.skip_consent"
+                  class="px-1.5 py-0.5 text-[10px] rounded bg-sky-50 text-sky-700 border border-sky-200"
+                >
+                  无感 SSO
+                </span>
+              </div>
             </td>
-            <td class="px-4 py-3">
+
+            <td class="px-4 py-3 align-top">
               <span class="px-2 py-0.5 text-xs rounded-full bg-slate-100 text-slate-700">
                 {{ modeLabel[a.access_mode] || a.access_mode }}
               </span>
+              <div class="text-[11px] text-slate-400 mt-1 font-mono">
+                默认角色: {{ a.default_role }}
+              </div>
             </td>
-            <td class="px-4 py-3">
+
+            <td class="px-4 py-3 align-top">
               <span
                 class="px-2 py-0.5 text-xs font-medium rounded-full"
                 :class="a.enabled
@@ -168,8 +429,16 @@ const modeLabel: Record<string, string> = {
                 {{ a.enabled ? '已启用' : '已停用' }}
               </span>
             </td>
-            <td class="px-4 py-3 text-right space-x-2 whitespace-nowrap">
+
+            <td class="px-4 py-3 align-top text-right space-x-2 whitespace-nowrap">
               <button class="text-indigo-600 hover:underline text-xs cursor-pointer" @click="openEdit(a)">编辑</button>
+              <button
+                v-if="a.oidc && a.oidc.token_endpoint_auth_method !== 'none'"
+                class="text-amber-600 hover:underline text-xs cursor-pointer"
+                @click="rotateSecret(a)"
+              >
+                轮换密钥
+              </button>
               <button class="text-red-600 hover:underline text-xs cursor-pointer" @click="deleteApp(a)">删除</button>
             </td>
           </tr>
@@ -177,79 +446,338 @@ const modeLabel: Record<string, string> = {
       </table>
     </div>
 
-    <ModalDialog :open="modalOpen" :title="editing ? '编辑应用' : '注册受保护应用'" @close="modalOpen = false">
-      <form class="space-y-4" @submit.prevent="submitForm">
-        <div v-if="formError" class="text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+    <!-- Unified Create / Edit App Modal (Forward Auth + OIDC) -->
+    <ModalDialog
+      :open="modalOpen"
+      :title="editing ? `编辑应用：${editing.name}` : '注册应用'"
+      size="lg"
+      @close="modalOpen = false"
+    >
+      <form class="space-y-5" @submit.prevent="submitForm">
+        <div v-if="formError" class="text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-3.5 py-2.5">
           {{ formError }}
         </div>
 
-        <div class="grid grid-cols-2 gap-3">
-          <div>
-            <label class="block text-sm font-medium text-slate-700 mb-1">应用标识 (code)</label>
-            <input v-model="form.code" required placeholder="app1" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" />
+        <!-- Basic Info & Access Policy -->
+        <div class="space-y-3.5">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-sm font-medium text-slate-700 mb-1">应用标识 (code) *</label>
+              <input
+                v-model="form.code"
+                required
+                placeholder="grafana / app1"
+                class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            <div>
+              <label class="block text-sm font-medium text-slate-700 mb-1">应用名称 *</label>
+              <input
+                v-model="form.name"
+                required
+                placeholder="Grafana 监控平台"
+                class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
           </div>
-          <div>
-            <label class="block text-sm font-medium text-slate-700 mb-1">应用名称</label>
-            <input v-model="form.name" required placeholder="数据看板" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-sm font-medium text-slate-700 mb-1">访问策略（同时作用于 Forward Auth 与 OIDC）</label>
+              <select v-model="form.access_mode" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
+                <option value="restricted">restricted（仅授权用户或角色可访）</option>
+                <option value="authenticated">authenticated（任意已登录用户可访）</option>
+                <option value="public">public（允许匿名访问）</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-sm font-medium text-slate-700 mb-1">默认角色（X-User-Role / app_role）</label>
+              <input
+                v-model="form.default_role"
+                placeholder="user"
+                class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+              />
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-sm font-medium text-slate-700 mb-1">门户入口 URL</label>
+              <input
+                v-model="form.home_url"
+                placeholder="https://grafana.yourdomain.com"
+                class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label class="block text-sm font-medium text-slate-700 mb-1">应用描述</label>
+              <input
+                v-model="form.description"
+                placeholder="可选简介"
+                class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-6">
+            <label class="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+              <input v-model="form.enabled" type="checkbox" class="rounded text-indigo-600" />
+              启用应用
+            </label>
+            <label class="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+              <input v-model="form.show_in_portal" type="checkbox" class="rounded text-indigo-600" />
+              在应用门户展示
+            </label>
           </div>
         </div>
 
-        <div class="grid grid-cols-3 gap-3">
-          <div class="col-span-2">
-            <label class="block text-sm font-medium text-slate-700 mb-1">匹配域名 (match_host)</label>
-            <input v-model="form.match_host" required placeholder="app1.yourdomain.com" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" />
-          </div>
-          <div>
-            <label class="block text-sm font-medium text-slate-700 mb-1">路径前缀</label>
-            <input v-model="form.match_path_prefix" required placeholder="/" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" />
-          </div>
-        </div>
-
-        <div class="grid grid-cols-2 gap-3">
-          <div>
-            <label class="block text-sm font-medium text-slate-700 mb-1">访问策略</label>
-            <select v-model="form.access_mode" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
-              <option value="restricted">restricted（仅授权用户）</option>
-              <option value="authenticated">authenticated（任意已登录用户）</option>
-              <option value="public">public（允许匿名访问）</option>
-            </select>
-          </div>
-          <div>
-            <label class="block text-sm font-medium text-slate-700 mb-1">默认角色 (X-User-Role)</label>
-            <input v-model="form.default_role" placeholder="user" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" />
-          </div>
-        </div>
-
-        <div>
-          <label class="block text-sm font-medium text-slate-700 mb-1">门户入口 URL</label>
-          <input v-model="form.home_url" placeholder="https://app1.yourdomain.com" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-        </div>
-
-        <div>
-          <label class="block text-sm font-medium text-slate-700 mb-1">应用描述</label>
-          <textarea v-model="form.description" rows="2" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-        </div>
-
-        <div class="flex items-center gap-6">
-          <label class="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
-            <input v-model="form.enabled" type="checkbox" class="rounded border-slate-300" />
-            启用应用
+        <!-- Mode 1: Forward Auth -->
+        <div class="rounded-xl border border-slate-200 p-4 space-y-3 bg-slate-50/50">
+          <label class="flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="text-sm font-semibold text-slate-900">Forward Auth 网关正向鉴权</div>
+              <div class="text-xs text-slate-500">通过 Caddy / Nginx 拦截请求并透传可信 X-User-* 身份头（零侵入）</div>
+            </div>
+            <input v-model="form.enable_forward_auth" type="checkbox" class="h-4 w-4 rounded text-indigo-600" />
           </label>
-          <label class="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
-            <input v-model="form.show_in_portal" type="checkbox" class="rounded border-slate-300" />
-            在应用门户展示
-          </label>
+
+          <div v-if="form.enable_forward_auth" class="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+            <div class="sm:col-span-2">
+              <label class="block text-xs font-medium text-slate-700 mb-1">匹配域名 (match_host) *</label>
+              <input
+                v-model="form.match_host"
+                placeholder="app1.yourdomain.com"
+                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono"
+              />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1">路径前缀</label>
+              <input
+                v-model="form.match_path_prefix"
+                placeholder="/"
+                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono"
+              />
+            </div>
+          </div>
         </div>
 
-        <div class="flex justify-end gap-2 pt-2">
-          <button type="button" class="px-4 py-2 text-sm rounded-lg border border-slate-300 cursor-pointer" @click="modalOpen = false">
+        <!-- Mode 2: OIDC SSO -->
+        <div class="rounded-xl border border-indigo-200/80 p-4 space-y-3.5 bg-indigo-50/20">
+          <label class="flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="text-sm font-semibold text-slate-900">OIDC 标准单点登录 (OpenID Connect)</div>
+              <div class="text-xs text-slate-500">
+                为支持 OIDC 的应用签发 RS256 ID Token 与 UserInfo，自动复用上方访问策略并注入 <code class="font-mono">app_role</code> 与 <code class="font-mono">roles</code>
+              </div>
+            </div>
+            <input v-model="form.enable_oidc" type="checkbox" class="h-4 w-4 rounded text-indigo-600" />
+          </label>
+
+          <div v-if="form.enable_oidc" class="space-y-3.5 pt-1">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-medium text-slate-700 mb-1">
+                  Client ID
+                  <span class="font-normal text-slate-400">
+                    {{ editing?.oidc ? '（已锁定）' : '（留空默认复用应用 code）' }}
+                  </span>
+                </label>
+                <input
+                  v-model="form.oidc_client_id"
+                  :disabled="Boolean(editing?.oidc)"
+                  :placeholder="form.code || '默认复用应用 code'"
+                  class="w-full rounded-lg border border-slate-300 bg-white disabled:bg-slate-100 disabled:text-slate-500 px-3 py-2 text-sm font-mono"
+                />
+              </div>
+
+              <div>
+                <label class="block text-xs font-medium text-slate-700 mb-1">Token 端点认证方式</label>
+                <select
+                  v-model="form.oidc_auth_method"
+                  class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="client_secret_basic">client_secret_basic（机密客户端，推荐）</option>
+                  <option value="client_secret_post">client_secret_post（机密客户端 POST）</option>
+                  <option value="none">none（公开客户端 / SPA，强制 PKCE）</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1">回调地址 (Redirect URIs) *（每行一个）</label>
+              <textarea
+                v-model="form.oidc_redirect_uris_text"
+                rows="2"
+                required
+                placeholder="https://grafana.yourdomain.com/login/generic_oauth"
+                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono"
+              />
+            </div>
+
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1">
+                登出回调地址 (Post-Logout Redirect URIs)
+                <span class="font-normal text-slate-400">（可选，每行一个）</span>
+              </label>
+              <textarea
+                v-model="form.oidc_logout_uris_text"
+                rows="2"
+                placeholder="https://grafana.yourdomain.com/"
+                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono"
+              />
+            </div>
+
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1.5">允许的 Scopes</label>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <label
+                  v-for="sc in allScopes"
+                  :key="sc.name"
+                  class="flex items-center gap-2 text-xs text-slate-700 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 cursor-pointer hover:bg-slate-50"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="form.oidc_allowed_scopes.includes(sc.name)"
+                    class="rounded text-indigo-600"
+                    @change="toggleScope(sc.name)"
+                  />
+                  <span>{{ sc.label }}</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-5">
+              <label class="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                <input v-model="form.oidc_skip_consent" type="checkbox" class="rounded text-indigo-600" />
+                跳过授权确认页（内部应用无感 SSO）
+              </label>
+              <label class="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                <input
+                  v-model="form.oidc_require_pkce"
+                  type="checkbox"
+                  :disabled="form.oidc_auth_method === 'none'"
+                  class="rounded text-indigo-600"
+                />
+                强制 PKCE (S256)
+              </label>
+              <label class="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                <input v-model="form.oidc_enable_refresh" type="checkbox" class="rounded text-indigo-600" />
+                允许 Refresh Token
+              </label>
+            </div>
+
+            <div class="grid grid-cols-3 gap-2.5">
+              <div>
+                <label class="block text-[11px] font-medium text-slate-600 mb-1">ID Token TTL (秒)</label>
+                <input
+                  v-model.number="form.oidc_id_token_ttl"
+                  type="number"
+                  min="60"
+                  class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label class="block text-[11px] font-medium text-slate-600 mb-1">Access Token TTL (秒)</label>
+                <input
+                  v-model.number="form.oidc_access_token_ttl"
+                  type="number"
+                  min="60"
+                  class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label class="block text-[11px] font-medium text-slate-600 mb-1">Refresh Token TTL (秒)</label>
+                <input
+                  v-model.number="form.oidc_refresh_token_ttl"
+                  type="number"
+                  min="300"
+                  class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            class="px-4 py-2 text-sm rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer"
+            @click="modalOpen = false"
+          >
             取消
           </button>
-          <button type="submit" :disabled="saving" class="px-4 py-2 text-sm rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer">
+          <button
+            type="submit"
+            :disabled="saving"
+            class="px-4 py-2 text-sm rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
+          >
             {{ saving ? '保存中...' : '保存' }}
           </button>
         </div>
       </form>
+    </ModalDialog>
+
+    <!-- One-time OIDC Client Secret Modal -->
+    <ModalDialog
+      :open="secretModalOpen"
+      title="请妥善保存 OIDC Client Secret"
+      size="md"
+      @close="secretModalOpen = false"
+    >
+      <div class="space-y-4">
+        <div class="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2.5">
+          <strong>Client Secret 仅展示这一次</strong>，关闭弹窗后无法再次查看明文（如遗失可在应用行点击「轮换密钥」重新生成）。
+        </div>
+
+        <div class="space-y-3 text-sm">
+          <div>
+            <div class="text-xs text-slate-500 mb-1">应用名称</div>
+            <div class="font-medium text-slate-900">{{ revealedAppName }}</div>
+          </div>
+
+          <div>
+            <div class="text-xs text-slate-500 mb-1">Client ID</div>
+            <div class="flex items-center gap-2">
+              <code class="flex-1 rounded-lg bg-slate-100 px-3 py-2 text-xs font-mono text-slate-900 break-all">
+                {{ revealedClientID }}
+              </code>
+              <button
+                type="button"
+                class="shrink-0 px-3 py-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-xs font-medium cursor-pointer"
+                @click="copyText('modal_cid', revealedClientID)"
+              >
+                {{ copiedKey === 'modal_cid' ? '已复制' : '复制' }}
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <div class="text-xs text-slate-500 mb-1">Client Secret</div>
+            <div class="flex items-center gap-2">
+              <code class="flex-1 rounded-lg bg-slate-100 px-3 py-2 text-xs font-mono text-slate-900 break-all">
+                {{ revealedSecret }}
+              </code>
+              <button
+                type="button"
+                class="shrink-0 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium cursor-pointer"
+                @click="copyText('modal_secret', revealedSecret)"
+              >
+                {{ copiedKey === 'modal_secret' ? '已复制' : '复制' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex justify-end pt-2">
+          <button
+            type="button"
+            class="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium cursor-pointer"
+            @click="secretModalOpen = false"
+          >
+            我已妥善保存
+          </button>
+        </div>
+      </div>
     </ModalDialog>
   </AppLayout>
 </template>

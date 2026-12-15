@@ -11,6 +11,9 @@ import (
 	"syscall"
 	"time"
 
+	gplifecycle "github.com/bkcarlos/goparts/lifecycle"
+	gplogger "github.com/bkcarlos/goparts/logger"
+
 	"vouch/internal/cli"
 	"vouch/internal/config"
 	"vouch/internal/database"
@@ -26,7 +29,10 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "serve":
-			runServer()
+			if err := runServer(); err != nil {
+				slog.Error("vouch server failed", "err", err)
+				os.Exit(1)
+			}
 			return
 		case "user":
 			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -54,7 +60,10 @@ func main() {
 		}
 	}
 
-	runServer()
+	if err := runServer(); err != nil {
+		slog.Error("vouch server failed", "err", err)
+		os.Exit(1)
+	}
 }
 
 func printMainUsage() {
@@ -68,47 +77,52 @@ func printMainUsage() {
 `)
 }
 
-func runServer() {
+func runServer() error {
 	cfg, err := config.Load()
 	if err != nil {
-		slog.Error("failed to load configuration", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("load configuration: %w", err)
 	}
 
-	logger := newLogger(cfg.LogLevel)
+	logger, err := newLogger(cfg.LogLevel)
+	if err != nil {
+		return fmt.Errorf("init logger: %w", err)
+	}
 	slog.SetDefault(logger)
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	initCtx, stopInit := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopInit()
 
-	pool, err := database.Connect(ctx, cfg.DatabaseURL)
+	pool, err := database.Connect(initCtx, cfg.DatabaseURL)
 	if err != nil {
-		logger.Error("failed to connect to PostgreSQL", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("connect to PostgreSQL: %w", err)
 	}
-	defer pool.Close()
+	poolManaged := false
+	defer func() {
+		if !poolManaged {
+			pool.Close()
+		}
+	}()
 
 	if cfg.AutoMigrate {
-		if err := database.Migrate(ctx, pool, logger); err != nil {
-			logger.Error("failed to run migrations", "err", err)
-			os.Exit(1)
+		if err := database.Migrate(initCtx, pool, logger); err != nil {
+			return fmt.Errorf("run migrations: %w", err)
 		}
 	}
 
 	repo := repository.New(pool)
 	svc := service.New(cfg, repo, logger)
 
-	if err := svc.BootstrapAdmin(ctx); err != nil {
-		logger.Error("failed to bootstrap initial admin", "err", err)
-		os.Exit(1)
+	if err := svc.BootstrapAdmin(initCtx); err != nil {
+		return fmt.Errorf("bootstrap initial admin: %w", err)
 	}
-
-	go svc.StartBackgroundJobs(ctx)
+	if err := svc.EnsureOIDCSigningKey(initCtx); err != nil {
+		return fmt.Errorf("ensure OIDC signing key: %w", err)
+	}
+	stopInit()
 
 	distFS, err := web.DistFS()
 	if err != nil {
-		logger.Error("failed to load embedded frontend assets", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("load embedded frontend assets: %w", err)
 	}
 
 	h := handler.New(cfg, svc, logger)
@@ -131,8 +145,17 @@ func runServer() {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
-	go func() {
+	mgr, err := gplifecycle.New(gplifecycle.Config{ShutdownTimeout: 10 * time.Second})
+	if err != nil {
+		return fmt.Errorf("init lifecycle manager: %w", err)
+	}
+	if err := mgr.Add("background-jobs", func(ctx context.Context) error {
+		svc.StartBackgroundJobs(ctx)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := mgr.Add("http-server", func(_ context.Context) error {
 		logger.Info("vouch server starting",
 			"addr", cfg.ListenAddr,
 			"public_url", cfg.PublicURL,
@@ -140,35 +163,38 @@ func runServer() {
 			"cookie_secure", cfg.CookieSecure,
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+			return err
 		}
-	}()
-
-	select {
-	case <-ctx.Done():
-		logger.Info("shutting down vouch server...")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			logger.Error("graceful shutdown failed", "err", err)
-		}
-	case err := <-errCh:
-		logger.Error("server exited with error", "err", err)
-		os.Exit(1)
+		return nil
+	}); err != nil {
+		return err
 	}
+	if err := mgr.OnQuiesce("http-shutdown", func(ctx context.Context) error {
+		logger.Info("shutting down vouch server...")
+		return srv.Shutdown(ctx)
+	}); err != nil {
+		return err
+	}
+	if err := mgr.OnStop("postgres-pool", func(_ context.Context) error {
+		pool.Close()
+		return nil
+	}); err != nil {
+		return err
+	}
+	poolManaged = true
+
+	return mgr.RunSignals(context.Background())
 }
 
-func newLogger(levelStr string) *slog.Logger {
-	var level slog.Level
-	switch levelStr {
-	case "debug":
-		level = slog.LevelDebug
-	case "warn":
-		level = slog.LevelWarn
-	case "error":
-		level = slog.LevelError
-	default:
-		level = slog.LevelInfo
+func newLogger(levelStr string) (*slog.Logger, error) {
+	level, err := gplogger.ToLevel(levelStr)
+	if err != nil {
+		level = gplogger.InfoLevel
 	}
-	return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+	return gplogger.New(gplogger.Config{
+		Format:  "text",
+		Level:   level,
+		Writer:  os.Stdout,
+		Service: "vouch",
+	})
 }

@@ -67,6 +67,36 @@ export interface PortalApp {
   role: string
 }
 
+export interface AppOIDCConfig {
+  client_id: string
+  client_secret_prefix: string
+  redirect_uris: string[]
+  post_logout_redirect_uris: string[]
+  allowed_scopes: string[]
+  grant_types: string[]
+  token_endpoint_auth_method: 'client_secret_basic' | 'client_secret_post' | 'none'
+  require_pkce: boolean
+  skip_consent: boolean
+  id_token_ttl_seconds: number
+  access_token_ttl_seconds: number
+  refresh_token_ttl_seconds: number
+}
+
+export interface AppOIDCPayload {
+  enabled: boolean
+  client_id?: string
+  redirect_uris?: string[]
+  post_logout_redirect_uris?: string[]
+  allowed_scopes?: string[]
+  grant_types?: string[]
+  token_endpoint_auth_method?: 'client_secret_basic' | 'client_secret_post' | 'none'
+  require_pkce?: boolean
+  skip_consent?: boolean
+  id_token_ttl_seconds?: number
+  access_token_ttl_seconds?: number
+  refresh_token_ttl_seconds?: number
+}
+
 export interface AppItem {
   id: string
   code: string
@@ -81,8 +111,26 @@ export interface AppItem {
   show_in_portal: boolean
   enabled: boolean
   sort_order: number
+  oidc?: AppOIDCConfig
+  oidc_client_secret?: string
   created_at: string
   updated_at: string
+}
+
+export interface AppPayload {
+  code: string
+  name: string
+  description: string
+  match_host: string
+  match_path_prefix: string
+  access_mode: 'restricted' | 'authenticated' | 'public'
+  default_role: string
+  home_url: string
+  icon_url: string
+  show_in_portal: boolean
+  enabled: boolean
+  sort_order: number
+  oidc?: AppOIDCPayload
 }
 
 export interface GrantDetail {
@@ -137,16 +185,53 @@ export interface MCPTokenItem {
   created_at: string
 }
 
+export interface OIDCScopeInfo {
+  name: string
+  label: string
+  description: string
+}
+
 export interface OAuthConsentInfo {
+  client_type: 'mcp' | 'oidc'
   client: {
     client_id: string
     client_name: string
     redirect_uris: string[]
+    app_code?: string
+    app_name?: string
   }
   user: User
+  has_access: boolean
+  skip_consent: boolean
   granted_role: string
   suggested_role: string
   allowed_roles: string[]
+  app?: {
+    id: string
+    code: string
+    name: string
+    description: string
+  }
+  app_role?: string
+  scopes?: OIDCScopeInfo[]
+}
+
+export interface OIDCProviderInfo {
+  issuer: string
+  discovery_url: string
+  authorization_endpoint: string
+  token_endpoint: string
+  userinfo_endpoint: string
+  jwks_uri: string
+  revocation_endpoint: string
+  end_session_endpoint: string
+  scopes_supported: string[]
+  signing_keys: Array<{
+    kid: string
+    algorithm: string
+    source: string
+    created_at: string
+  }>
 }
 
 export interface Pagination {
@@ -250,6 +335,9 @@ export const api = {
     code_challenge_method: string
     scope: string
     state: string
+    nonce?: string
+    prompt?: string
+    max_age?: string
     resource: string
   }) {
     return request<{ data: { redirect_url: string } }>('/api/oauth/consent', {
@@ -344,24 +432,32 @@ export const api = {
     return request<void>(`/api/admin/roles/${id}`, { method: 'DELETE' })
   },
 
-  // Admin: Apps
+  // Admin: Apps (Forward Auth + OIDC unified)
   adminListApps() {
     return request<{ data: AppItem[] }>('/api/admin/apps')
   },
-  adminCreateApp(payload: Omit<AppItem, 'id' | 'created_at' | 'updated_at'>) {
+  adminCreateApp(payload: AppPayload) {
     return request<{ data: AppItem }>('/api/admin/apps', {
       method: 'POST',
       body: JSON.stringify(payload),
     })
   },
-  adminUpdateApp(id: string, payload: Omit<AppItem, 'id' | 'created_at' | 'updated_at'>) {
+  adminUpdateApp(id: string, payload: AppPayload) {
     return request<{ data: AppItem }>(`/api/admin/apps/${id}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     })
   },
+  adminRotateAppOIDCSecret(id: string) {
+    return request<{ data: AppItem }>(`/api/admin/apps/${id}/oidc/rotate-secret`, {
+      method: 'POST',
+    })
+  },
   adminDeleteApp(id: string) {
     return request<void>(`/api/admin/apps/${id}`, { method: 'DELETE' })
+  },
+  adminGetOIDCInfo() {
+    return request<{ data: OIDCProviderInfo }>('/api/admin/oidc-info')
   },
 
   // Admin: Grants

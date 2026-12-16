@@ -85,6 +85,37 @@ async function loadApps() {
 
 onMounted(loadApps)
 
+const keyBusy = ref(false)
+const keyError = ref('')
+
+async function rotateSigningKey() {
+  if (!window.confirm('确认生成新的签名密钥？新密钥将立即用于签发令牌，旧密钥仍保留在 JWKS 中用于验证已签发的令牌。')) return
+  keyBusy.value = true
+  keyError.value = ''
+  try {
+    const res = await api.adminRotateOIDCSigningKey()
+    oidcInfo.value = res.data
+  } catch (e) {
+    keyError.value = e instanceof ApiError ? e.message : '轮换签名密钥失败'
+  } finally {
+    keyBusy.value = false
+  }
+}
+
+async function retireSigningKey(kid: string) {
+  if (!window.confirm(`确认停用签名密钥 ${kid}？停用后由该密钥签发且尚未过期的令牌将无法再被验证。`)) return
+  keyBusy.value = true
+  keyError.value = ''
+  try {
+    const res = await api.adminRetireOIDCSigningKey(kid)
+    oidcInfo.value = res.data
+  } catch (e) {
+    keyError.value = e instanceof ApiError ? e.message : '停用签名密钥失败'
+  } finally {
+    keyBusy.value = false
+  }
+}
+
 async function copyText(key: string, val: string) {
   try {
     await navigator.clipboard.writeText(val)
@@ -324,6 +355,48 @@ const authMethodShort: Record<string, string> = {
           >
             {{ copiedKey === item.key ? '已复制' : '复制' }}
           </button>
+        </div>
+      </div>
+
+      <div class="mt-4 border-t border-slate-100 pt-4">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <h3 class="text-xs font-semibold text-slate-700">签名密钥（JWKS）</h3>
+          <button
+            v-if="oidcInfo.key_rotation_supported"
+            type="button"
+            :disabled="keyBusy"
+            class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-xs text-slate-700 cursor-pointer"
+            @click="rotateSigningKey"
+          >
+            轮换签名密钥
+          </button>
+          <span v-else class="text-[11px] text-slate-400">密钥由配置文件固定，需替换配置进行轮换</span>
+        </div>
+        <div v-if="keyError" class="mb-2 rounded bg-red-50 border border-red-200 px-3 py-1.5 text-xs text-red-700">
+          {{ keyError }}
+        </div>
+        <div class="space-y-1.5">
+          <div
+            v-for="k in oidcInfo.signing_keys"
+            :key="k.kid"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 border border-slate-200/80 px-3 py-1.5 text-xs"
+          >
+            <div class="flex flex-wrap items-center gap-2 min-w-0">
+              <span class="font-mono text-slate-800 truncate">{{ k.kid }}</span>
+              <span class="text-slate-400">{{ k.algorithm }} · {{ k.source }}</span>
+              <span v-if="k.primary" class="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">主密钥</span>
+              <span v-if="k.encrypted" class="px-1.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">已加密</span>
+            </div>
+            <button
+              v-if="!k.primary && k.source === 'database'"
+              type="button"
+              :disabled="keyBusy"
+              class="px-2 py-0.5 rounded border border-red-200 bg-white hover:bg-red-50 disabled:opacity-60 text-red-600 cursor-pointer"
+              @click="retireSigningKey(k.kid)"
+            >
+              停用
+            </button>
+          </div>
         </div>
       </div>
     </div>

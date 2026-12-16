@@ -226,8 +226,24 @@ export interface OIDCProviderInfo {
     kid: string
     algorithm: string
     source: string
+    primary: boolean
+    encrypted: boolean
     created_at: string
   }>
+  key_rotation_supported: boolean
+}
+
+export interface OIDCLogoutParams {
+  id_token_hint?: string
+  client_id?: string
+  post_logout_redirect_uri?: string
+  state?: string
+}
+
+export interface OIDCLogoutInfo {
+  client_id?: string
+  client_name?: string
+  redirect_url?: string
 }
 
 export interface Pagination {
@@ -317,6 +333,15 @@ export const api = {
   },
   revokeOwnMCPToken(id: string) {
     return request<void>(`/api/auth/mcp-tokens/${id}`, { method: 'DELETE' })
+  },
+  oidcLogoutInfo(queryString: string) {
+    return request<{ data: OIDCLogoutInfo }>(`/api/oauth/logout?${queryString}`)
+  },
+  oidcLogoutConfirm(payload: OIDCLogoutParams) {
+    return request<{ data: { redirect_url: string } }>('/api/oauth/logout', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
   },
   oauthConsentInfo(queryString: string) {
     return request<{ data: OAuthConsentInfo }>(`/api/oauth/consent?${queryString}`)
@@ -454,6 +479,14 @@ export const api = {
   },
   adminGetOIDCInfo() {
     return request<{ data: OIDCProviderInfo }>('/api/admin/oidc-info')
+  },
+  adminRotateOIDCSigningKey() {
+    return request<{ data: OIDCProviderInfo }>('/api/admin/oidc-keys/rotate', { method: 'POST' })
+  },
+  adminRetireOIDCSigningKey(kid: string) {
+    return request<{ data: OIDCProviderInfo }>(`/api/admin/oidc-keys/${encodeURIComponent(kid)}`, {
+      method: 'DELETE',
+    })
   },
 
   // Admin: Grants

@@ -53,6 +53,7 @@ func NewRouter(h *handler.Handler, webFS fs.FS, logger *slog.Logger, mcpHandler 
 	r.Options("/.well-known/jwks.json", h.OAuthCORSPreflight("GET, OPTIONS"))
 
 	r.Get("/oauth/authorize", h.OAuthAuthorize(spaFallback))
+	r.Post("/oauth/authorize", h.OAuthAuthorize(spaFallback))
 	r.Post("/oauth/register", h.OAuthRegister)
 	r.Post("/oauth/token", h.OAuthToken)
 	r.Options("/oauth/token", h.OAuthCORSPreflight("POST, OPTIONS"))
@@ -97,6 +98,8 @@ func NewRouter(h *handler.Handler, webFS fs.FS, logger *slog.Logger, mcpHandler 
 
 			r.Get("/oauth/consent", h.OAuthConsentInfo)
 			r.Post("/oauth/consent", h.OAuthConsentDecision)
+			r.Get("/oauth/logout", h.OIDCLogoutInfo)
+			r.Post("/oauth/logout", h.OIDCLogoutConfirm)
 		})
 
 		// Super Admin console routes
@@ -128,6 +131,8 @@ func NewRouter(h *handler.Handler, webFS fs.FS, logger *slog.Logger, mcpHandler 
 			r.Delete("/apps/{id}", h.AdminDeleteApp)
 			r.Post("/apps/{id}/oidc/rotate-secret", h.AdminRotateAppOIDCSecret)
 			r.Get("/oidc-info", h.AdminGetOIDCInfo)
+			r.Post("/oidc-keys/rotate", h.AdminRotateOIDCSigningKey)
+			r.Delete("/oidc-keys/{kid}", h.AdminRetireOIDCSigningKey)
 
 			r.Get("/grants", h.AdminListGrants)
 			r.Put("/grants", h.AdminUpsertGrant)

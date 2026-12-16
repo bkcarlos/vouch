@@ -15,6 +15,12 @@ const router = createRouter({
       meta: { public: true },
     },
     {
+      path: '/logout',
+      name: 'oidc-logout',
+      component: () => import('../views/LogoutView.vue'),
+      meta: { public: true },
+    },
+    {
       path: '/forbidden',
       name: 'forbidden',
       component: () => import('../views/ForbiddenView.vue'),

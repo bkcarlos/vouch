@@ -292,18 +292,18 @@ const appFromClause = `
 func scanApp(row pgx.Row) (*model.App, error) {
 	a := &model.App{}
 	var (
-		clientID        *string
-		secretPrefix    *string
-		redirectURIs    []string
-		logoutURIs      []string
-		allowedScopes   []string
-		grantTypes      []string
-		authMethod      *string
-		requirePKCE     *bool
-		skipConsent     *bool
-		idTTL           *int
-		accessTTL       *int
-		refreshTTL      *int
+		clientID      *string
+		secretPrefix  *string
+		redirectURIs  []string
+		logoutURIs    []string
+		allowedScopes []string
+		grantTypes    []string
+		authMethod    *string
+		requirePKCE   *bool
+		skipConsent   *bool
+		idTTL         *int
+		accessTTL     *int
+		refreshTTL    *int
 	)
 	err := row.Scan(
 		&a.ID, &a.Code, &a.Name, &a.Description,
@@ -1075,11 +1075,11 @@ func (r *Repository) GetSecurityAnomalyReport(ctx context.Context, windowHours i
 
 func (r *Repository) CreateMCPToken(ctx context.Context, t *model.MCPToken) error {
 	query := `
-		INSERT INTO mcp_tokens (token_hash, token_prefix, user_id, name, max_role, ip_address, user_agent, expires_at)
-		VALUES ($1, $2, $3, $4, $5, NULLIF($6, '')::inet, $7, $8)
+		INSERT INTO mcp_tokens (token_hash, token_prefix, user_id, name, max_role, ip_address, user_agent, expires_at, grant_id)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, '')::inet, $7, $8, $9)
 		RETURNING id, created_at`
 	return r.pool.QueryRow(ctx, query,
-		t.TokenHash, t.TokenPrefix, t.UserID, t.Name, t.MaxRole, t.IPAddress, t.UserAgent, t.ExpiresAt,
+		t.TokenHash, t.TokenPrefix, t.UserID, t.Name, t.MaxRole, t.IPAddress, t.UserAgent, t.ExpiresAt, t.GrantID,
 	).Scan(&t.ID, &t.CreatedAt)
 }
 
@@ -1419,18 +1419,13 @@ func (r *Repository) CreateOAuthCode(ctx context.Context, code *model.OAuthCode)
 	).Scan(&code.ID, &code.CreatedAt)
 }
 
-// ConsumeOAuthCode atomically marks a valid, unused authorization code as used and returns it.
-func (r *Repository) ConsumeOAuthCode(ctx context.Context, codeHash string) (*model.OAuthCode, error) {
-	c := &model.OAuthCode{}
-	err := r.pool.QueryRow(ctx, `
-		UPDATE oauth_codes
-		SET used_at = NOW()
-		WHERE code_hash = $1 AND used_at IS NULL AND expires_at > NOW()
-		RETURNING id, code_hash, client_id, user_id, redirect_uri,
+const oauthCodeColumns = `id, code_hash, client_id, user_id, redirect_uri,
 		          code_challenge, code_challenge_method,
-		          max_role, scope, nonce, auth_time, resource, expires_at, used_at, created_at`,
-		codeHash,
-	).Scan(
+		          max_role, scope, nonce, auth_time, resource, expires_at, used_at, created_at`
+
+func scanOAuthCode(row pgx.Row) (*model.OAuthCode, error) {
+	c := &model.OAuthCode{}
+	err := row.Scan(
 		&c.ID, &c.CodeHash, &c.ClientID, &c.UserID, &c.RedirectURI,
 		&c.CodeChallenge, &c.CodeChallengeMethod,
 		&c.MaxRole, &c.Scope, &c.Nonce, &c.AuthTime, &c.Resource,
@@ -1442,35 +1437,75 @@ func (r *Repository) ConsumeOAuthCode(ctx context.Context, codeHash string) (*mo
 	return c, nil
 }
 
+// GetOAuthCodeByHash returns an authorization code record regardless of its used/expired state
+// (used for client authentication before consumption and for replay detection).
+func (r *Repository) GetOAuthCodeByHash(ctx context.Context, codeHash string) (*model.OAuthCode, error) {
+	return scanOAuthCode(r.pool.QueryRow(ctx, `SELECT `+oauthCodeColumns+` FROM oauth_codes WHERE code_hash = $1`, codeHash))
+}
+
+// ConsumeOAuthCode atomically marks a valid, unused authorization code as used and returns it.
+func (r *Repository) ConsumeOAuthCode(ctx context.Context, codeHash string) (*model.OAuthCode, error) {
+	return scanOAuthCode(r.pool.QueryRow(ctx, `
+		UPDATE oauth_codes
+		SET used_at = NOW()
+		WHERE code_hash = $1 AND used_at IS NULL AND expires_at > NOW()
+		RETURNING `+oauthCodeColumns,
+		codeHash,
+	))
+}
+
 func (r *Repository) CreateOAuthRefreshToken(ctx context.Context, rt *model.OAuthRefreshToken) error {
 	authTime := rt.AuthTime
 	if authTime.IsZero() {
 		authTime = time.Now()
 	}
 	return r.pool.QueryRow(ctx, `
-		INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, max_role, scope, auth_time, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, grant_id, max_role, scope, auth_time, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id, created_at`,
-		rt.TokenHash, rt.ClientID, rt.UserID, rt.MaxRole, rt.Scope, authTime, rt.ExpiresAt,
+		rt.TokenHash, rt.ClientID, rt.UserID, rt.GrantID, rt.MaxRole, rt.Scope, authTime, rt.ExpiresAt,
 	).Scan(&rt.ID, &rt.CreatedAt)
 }
 
-func (r *Repository) ConsumeOAuthRefreshToken(ctx context.Context, tokenHash string) (*model.OAuthRefreshToken, error) {
+const oauthRefreshTokenColumns = `id, token_hash, client_id, user_id, grant_id, max_role, scope, auth_time, expires_at, revoked_at, created_at`
+
+func scanOAuthRefreshToken(row pgx.Row) (*model.OAuthRefreshToken, error) {
 	rt := &model.OAuthRefreshToken{}
-	err := r.pool.QueryRow(ctx, `
-		UPDATE oauth_refresh_tokens
-		SET revoked_at = NOW()
-		WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()
-		RETURNING id, token_hash, client_id, user_id, max_role, scope, auth_time, expires_at, revoked_at, created_at`,
-		tokenHash,
-	).Scan(
-		&rt.ID, &rt.TokenHash, &rt.ClientID, &rt.UserID, &rt.MaxRole, &rt.Scope, &rt.AuthTime,
+	err := row.Scan(
+		&rt.ID, &rt.TokenHash, &rt.ClientID, &rt.UserID, &rt.GrantID, &rt.MaxRole, &rt.Scope, &rt.AuthTime,
 		&rt.ExpiresAt, &rt.RevokedAt, &rt.CreatedAt,
 	)
 	if err != nil {
 		return nil, mapErr(err)
 	}
 	return rt, nil
+}
+
+// GetOAuthRefreshTokenByHash returns a refresh token record regardless of its revoked/expired state.
+func (r *Repository) GetOAuthRefreshTokenByHash(ctx context.Context, tokenHash string) (*model.OAuthRefreshToken, error) {
+	return scanOAuthRefreshToken(r.pool.QueryRow(ctx, `SELECT `+oauthRefreshTokenColumns+` FROM oauth_refresh_tokens WHERE token_hash = $1`, tokenHash))
+}
+
+func (r *Repository) ConsumeOAuthRefreshToken(ctx context.Context, tokenHash string) (*model.OAuthRefreshToken, error) {
+	return scanOAuthRefreshToken(r.pool.QueryRow(ctx, `
+		UPDATE oauth_refresh_tokens
+		SET revoked_at = NOW()
+		WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()
+		RETURNING `+oauthRefreshTokenColumns,
+		tokenHash,
+	))
+}
+
+// RevokeOAuthGrant revokes every access token (OIDC + MCP) and refresh token issued from one authorization grant.
+func (r *Repository) RevokeOAuthGrant(ctx context.Context, grantID uuid.UUID) error {
+	if _, err := r.pool.Exec(ctx, `UPDATE oidc_access_tokens SET revoked_at = NOW() WHERE grant_id = $1 AND revoked_at IS NULL`, grantID); err != nil {
+		return err
+	}
+	if _, err := r.pool.Exec(ctx, `UPDATE mcp_tokens SET revoked_at = NOW() WHERE grant_id = $1 AND revoked_at IS NULL`, grantID); err != nil {
+		return err
+	}
+	_, err := r.pool.Exec(ctx, `UPDATE oauth_refresh_tokens SET revoked_at = NOW() WHERE grant_id = $1 AND revoked_at IS NULL`, grantID)
+	return err
 }
 
 func (r *Repository) RevokeOAuthRefreshTokenByHash(ctx context.Context, tokenHash, clientID string) error {
@@ -1497,9 +1532,11 @@ func (r *Repository) RevokeAllUserOAuthRefreshTokens(ctx context.Context, userID
 	return err
 }
 
+// CleanupExpiredOAuthRecords purges stale OAuth artifacts. Used authorization codes and revoked refresh tokens are
+// retained for a while so that replay / reuse can still be detected and the whole grant revoked.
 func (r *Repository) CleanupExpiredOAuthRecords(ctx context.Context) error {
-	_, _ = r.pool.Exec(ctx, `DELETE FROM oauth_codes WHERE expires_at < NOW() - INTERVAL '1 hour' OR used_at IS NOT NULL`)
+	_, _ = r.pool.Exec(ctx, `DELETE FROM oauth_codes WHERE expires_at < NOW() - INTERVAL '24 hours'`)
 	_, _ = r.pool.Exec(ctx, `DELETE FROM oidc_access_tokens WHERE expires_at < NOW() - INTERVAL '1 hour' OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '24 hours')`)
-	_, err := r.pool.Exec(ctx, `DELETE FROM oauth_refresh_tokens WHERE expires_at < NOW() - INTERVAL '1 hour' OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '24 hours')`)
+	_, err := r.pool.Exec(ctx, `DELETE FROM oauth_refresh_tokens WHERE expires_at < NOW() - INTERVAL '1 hour' OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '7 days')`)
 	return err
 }

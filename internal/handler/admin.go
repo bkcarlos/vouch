@@ -3,6 +3,7 @@ package handler
 import (
 	"net/http"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
 	"vouch/internal/service"
@@ -269,6 +270,28 @@ func (h *Handler) AdminRotateAppOIDCSecret(w http.ResponseWriter, r *http.Reques
 
 func (h *Handler) AdminGetOIDCInfo(w http.ResponseWriter, r *http.Request) {
 	info, err := h.svc.GetOIDCProviderInfo(r.Context())
+	if err != nil {
+		h.handleServiceErr(w, err)
+		return
+	}
+	writeData(w, http.StatusOK, info)
+}
+
+// AdminRotateOIDCSigningKey generates a new primary OIDC signing key (previous keys stay in the JWKS).
+func (h *Handler) AdminRotateOIDCSigningKey(w http.ResponseWriter, r *http.Request) {
+	actor := &currentSession(r).User
+	info, err := h.svc.RotateOIDCSigningKey(r.Context(), actor, h.clientIP(r), r.UserAgent())
+	if err != nil {
+		h.handleServiceErr(w, err)
+		return
+	}
+	writeData(w, http.StatusOK, info)
+}
+
+// AdminRetireOIDCSigningKey removes a non-primary signing key from the JWKS.
+func (h *Handler) AdminRetireOIDCSigningKey(w http.ResponseWriter, r *http.Request) {
+	actor := &currentSession(r).User
+	info, err := h.svc.RetireOIDCSigningKey(r.Context(), actor, chi.URLParam(r, "kid"), h.clientIP(r), r.UserAgent())
 	if err != nil {
 		h.handleServiceErr(w, err)
 		return

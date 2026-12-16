@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
@@ -50,15 +52,19 @@ func TestBuildOIDCUserClaims(t *testing.T) {
 		Name: "Grafana",
 	}
 
-	claims := buildOIDCUserClaims(user, "openid profile email roles", app, "admin")
+	claims := buildOIDCUserClaims(user, "openid profile email roles", app, "admin", false)
 	if claims["sub"] != uid.String() {
 		t.Fatalf("sub = %v, want %s", claims["sub"], uid.String())
 	}
 	if claims["preferred_username"] != "alice" || claims["name"] != "Alice Wang" {
 		t.Fatalf("unexpected profile claims: %+v", claims)
 	}
-	if claims["email"] != "alice@example.com" || claims["email_verified"] != true {
+	// Vouch has no email verification flow: email_verified must default to false.
+	if claims["email"] != "alice@example.com" || claims["email_verified"] != false {
 		t.Fatalf("unexpected email claims: %+v", claims)
+	}
+	if verified := buildOIDCUserClaims(user, "openid email", app, "admin", true); verified["email_verified"] != true {
+		t.Fatalf("expected email_verified=true when operator vouches for emails: %+v", verified)
 	}
 	roles, ok := claims["roles"].([]string)
 	if !ok || len(roles) != 2 || roles[0] != "dev" || roles[1] != "super_admin" {
@@ -73,7 +79,7 @@ func TestBuildOIDCUserClaims(t *testing.T) {
 	}
 
 	// Minimal openid-only scope must omit profile, email, roles.
-	minClaims := buildOIDCUserClaims(user, "openid", app, "admin")
+	minClaims := buildOIDCUserClaims(user, "openid", app, "admin", false)
 	if _, has := minClaims["email"]; has {
 		t.Fatalf("email should not be present without email scope")
 	}
@@ -177,5 +183,91 @@ func TestServiceOIDCKeysFromConfigPEM(t *testing.T) {
 	}
 	if info.Issuer != "https://auth.example.com" || info.JWKSURI != "https://auth.example.com/.well-known/jwks.json" {
 		t.Fatalf("unexpected provider info: %+v", info)
+	}
+}
+
+func TestNarrowScope(t *testing.T) {
+	got, err := narrowScope("openid profile email offline_access", "")
+	if err != nil || got != "openid profile email offline_access" {
+		t.Fatalf("empty scope must keep original, got %q err=%v", got, err)
+	}
+	got, err = narrowScope("openid profile email offline_access", "openid email email")
+	if err != nil || got != "openid email" {
+		t.Fatalf("narrowScope subset = %q err=%v", got, err)
+	}
+	if _, err := narrowScope("openid profile", "openid roles"); !errors.Is(err, ErrOAuthInvalidScope) {
+		t.Fatalf("expected invalid_scope when exceeding original grant, got %v", err)
+	}
+}
+
+func TestOAuthErrorCode(t *testing.T) {
+	cases := map[error]string{
+		fmt.Errorf("%w: x", ErrOAuthInvalidGrant):           "invalid_grant",
+		fmt.Errorf("%w: x", ErrOAuthUnauthorizedClient):     "unauthorized_client",
+		fmt.Errorf("%w: x", ErrOAuthRequestURINotSupported): "request_uri_not_supported",
+		fmt.Errorf("%w: x", ErrOAuthInvalidScope):           "invalid_scope",
+		errors.New("pq: connection refused"):                "server_error",
+	}
+	for err, want := range cases {
+		if got := OAuthErrorCode(err); got != want {
+			t.Fatalf("OAuthErrorCode(%v) = %q, want %q", err, got, want)
+		}
+	}
+}
+
+func newTestOIDCService(t *testing.T) (*Service, *security.OIDCKeyPair) {
+	t.Helper()
+	kp, err := security.GenerateRSASigningKey()
+	if err != nil {
+		t.Fatalf("GenerateRSASigningKey failed: %v", err)
+	}
+	cfg := &config.Config{PublicURL: "https://auth.example.com", OIDCSigningKeyPEM: kp.PrivateKeyPEM}
+	return New(cfg, nil, slog.New(slog.NewTextHandler(io.Discard, nil))), kp
+}
+
+func TestVerifyIDTokenHint(t *testing.T) {
+	svc, kp := newTestOIDCService(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	base := func() map[string]any {
+		return map[string]any{"iss": "https://auth.example.com", "sub": "user-1", "aud": "grafana", "iat": now - 7200, "exp": now - 3600}
+	}
+
+	idToken, _ := security.SignJWT(kp, base())
+	claims, err := svc.VerifyIDTokenHint(ctx, idToken)
+	if err != nil || claims["sub"] != "user-1" {
+		t.Fatalf("expired but valid ID Token must be accepted as hint: claims=%v err=%v", claims, err)
+	}
+
+	accessToken, _ := security.SignJWTWithType(kp, security.JWTTypeAccessToken, base())
+	if _, err := svc.VerifyIDTokenHint(ctx, accessToken); err == nil {
+		t.Fatalf("at+jwt access token must not be accepted as id_token_hint")
+	}
+
+	foreign := base()
+	foreign["iss"] = "https://evil.example.com"
+	foreignTok, _ := security.SignJWT(kp, foreign)
+	if _, err := svc.VerifyIDTokenHint(ctx, foreignTok); err == nil {
+		t.Fatalf("id_token_hint from another issuer must be rejected")
+	}
+}
+
+func TestResolveOIDCLogoutClientMismatch(t *testing.T) {
+	svc, kp := newTestOIDCService(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	idToken, _ := security.SignJWT(kp, map[string]any{"iss": "https://auth.example.com", "sub": "user-1", "aud": "grafana", "iat": now, "exp": now + 60})
+
+	d := svc.ResolveOIDCLogout(ctx, OIDCLogoutRequest{IDTokenHint: idToken, ClientID: "gitlab"})
+	if d.HintValid || d.RedirectURL != "" {
+		t.Fatalf("client_id / id_token_hint mismatch must not be trusted: %+v", d)
+	}
+	d = svc.ResolveOIDCLogout(ctx, OIDCLogoutRequest{IDTokenHint: idToken, ClientID: "grafana"})
+	if !d.HintValid || d.HintSubject != "user-1" || d.ClientID != "grafana" {
+		t.Fatalf("matching client_id / id_token_hint must be trusted: %+v", d)
+	}
+	d = svc.ResolveOIDCLogout(ctx, OIDCLogoutRequest{IDTokenHint: "not-a-jwt"})
+	if d.HintValid {
+		t.Fatalf("malformed id_token_hint must not be trusted")
 	}
 }

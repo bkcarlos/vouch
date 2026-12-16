@@ -171,14 +171,28 @@ func ComputeAtHash(accessToken string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:len(sum)/2])
 }
 
-// SignJWT signs a claims map into a compact RS256 JWS token.
+// JWT `typ` header values used to distinguish token kinds and prevent token confusion.
+const (
+	JWTTypeJWT         = "JWT"
+	JWTTypeAccessToken = "at+jwt" // RFC 9068 Section 2.1
+)
+
+// SignJWT signs a claims map into a compact RS256 JWS token with `typ: JWT` (used for ID Tokens).
 func SignJWT(kp *OIDCKeyPair, claims map[string]any) (string, error) {
+	return SignJWTWithType(kp, JWTTypeJWT, claims)
+}
+
+// SignJWTWithType signs a claims map into a compact RS256 JWS token with an explicit `typ` header.
+func SignJWTWithType(kp *OIDCKeyPair, typ string, claims map[string]any) (string, error) {
 	if kp == nil || kp.PrivateKey == nil {
 		return "", errors.New("missing signing key")
 	}
+	if typ == "" {
+		typ = JWTTypeJWT
+	}
 	header := map[string]string{
 		"alg": OIDCSigningAlgRS256,
-		"typ": "JWT",
+		"typ": typ,
 		"kid": kp.KID,
 	}
 	headerJSON, err := json.Marshal(header)
@@ -208,26 +222,46 @@ type jwtHeader struct {
 // VerifyJWT verifies an RS256 compact JWS token against a map of kid -> *rsa.PublicKey.
 // If allowExpired is true (e.g. for id_token_hint on end_session_endpoint), expiration is not enforced.
 func VerifyJWT(token string, keys map[string]*rsa.PublicKey, allowExpired bool) (map[string]any, error) {
+	claims, _, err := VerifyJWTWithType(token, keys, allowExpired)
+	return claims, err
+}
+
+// VerifyJWTWithType is like VerifyJWT but also returns the (case-insensitive normalized) `typ` header.
+func VerifyJWTWithType(token string, keys map[string]*rsa.PublicKey, allowExpired bool) (map[string]any, string, error) {
+	claims, hdr, err := verifyJWT(token, keys, allowExpired)
+	if err != nil {
+		return nil, "", err
+	}
+	return claims, NormalizeJWTType(hdr.Typ), nil
+}
+
+// NormalizeJWTType lower-cases a `typ` header and strips the optional `application/` prefix (RFC 7515 4.1.9).
+func NormalizeJWTType(typ string) string {
+	typ = strings.ToLower(strings.TrimSpace(typ))
+	return strings.TrimPrefix(typ, "application/")
+}
+
+func verifyJWT(token string, keys map[string]*rsa.PublicKey, allowExpired bool) (map[string]any, jwtHeader, error) {
+	var hdr jwtHeader
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return nil, ErrInvalidJWT
+		return nil, hdr, ErrInvalidJWT
 	}
 
 	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return nil, ErrInvalidJWT
+		return nil, hdr, ErrInvalidJWT
 	}
-	var hdr jwtHeader
 	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
-		return nil, ErrInvalidJWT
+		return nil, hdr, ErrInvalidJWT
 	}
 	if hdr.Alg != OIDCSigningAlgRS256 {
-		return nil, ErrUnsupportedJWTAlg
+		return nil, hdr, ErrUnsupportedJWTAlg
 	}
 
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return nil, ErrInvalidJWT
+		return nil, hdr, ErrInvalidJWT
 	}
 
 	signingInput := parts[0] + "." + parts[1]
@@ -237,10 +271,10 @@ func VerifyJWT(token string, keys map[string]*rsa.PublicKey, allowExpired bool) 
 	if hdr.Kid != "" {
 		pub, ok := keys[hdr.Kid]
 		if !ok || pub == nil {
-			return nil, ErrUnknownSigningKey
+			return nil, hdr, ErrUnknownSigningKey
 		}
 		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sigBytes); err != nil {
-			return nil, ErrInvalidJWTSignature
+			return nil, hdr, ErrInvalidJWTSignature
 		}
 		verified = true
 	} else {
@@ -251,27 +285,57 @@ func VerifyJWT(token string, keys map[string]*rsa.PublicKey, allowExpired bool) 
 			}
 		}
 		if !verified {
-			return nil, ErrInvalidJWTSignature
+			return nil, hdr, ErrInvalidJWTSignature
 		}
 	}
 
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return nil, ErrInvalidJWT
+		return nil, hdr, ErrInvalidJWT
 	}
 	var claims map[string]any
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return nil, ErrInvalidJWT
+		return nil, hdr, ErrInvalidJWT
 	}
 
 	if !allowExpired {
 		exp, ok := numericClaim(claims, "exp")
 		if !ok || time.Now().Unix() > exp+30 {
-			return nil, ErrExpiredJWT
+			return nil, hdr, ErrExpiredJWT
 		}
 	}
 
-	return claims, nil
+	return claims, hdr, nil
+}
+
+// AudienceContains reports whether a JWT `aud` claim (string or array) contains the target.
+func AudienceContains(claims map[string]any, target string) bool {
+	switch aud := claims["aud"].(type) {
+	case string:
+		return aud == target
+	case []any:
+		for _, a := range aud {
+			if s, ok := a.(string); ok && s == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// FirstAudience returns the single (or first) audience of a JWT `aud` claim.
+func FirstAudience(claims map[string]any) string {
+	switch aud := claims["aud"].(type) {
+	case string:
+		return aud
+	case []any:
+		if len(aud) > 0 {
+			if s, ok := aud[0].(string); ok {
+				return s
+			}
+		}
+	}
+	return ""
 }
 
 func numericClaim(claims map[string]any, key string) (int64, bool) {

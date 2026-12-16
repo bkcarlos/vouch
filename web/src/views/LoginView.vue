@@ -21,6 +21,12 @@ const redirectParam = () => {
 
 const isReauth = () => route.query.reauth === '1'
 
+// OIDC login_hint: pre-fill the username field (never trusted for authentication).
+const loginHint = route.query.login_hint
+if (typeof loginHint === 'string' && loginHint.length <= 255) {
+  username.value = loginHint
+}
+
 onMounted(async () => {
   if (!auth.initialized) {
     await auth.fetchMe()

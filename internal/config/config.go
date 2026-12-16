@@ -32,6 +32,11 @@ type Config struct {
 	MCPReadOnly            bool
 	OIDCSigningKeyPEM      string
 	OIDCSigningKeyFile     string
+	// OIDCKeyEncryptionKey seals database-stored OIDC private keys with AES-256-GCM when set.
+	OIDCKeyEncryptionKey string
+	// OIDCEmailVerified controls the `email_verified` claim. Vouch has no email verification flow,
+	// so it defaults to false unless the operator vouches for admin-managed email addresses.
+	OIDCEmailVerified bool
 }
 
 // rawConfig defines the declarative env/default/validation schema loaded by goparts/config.
@@ -54,6 +59,9 @@ type rawConfig struct {
 	MCPReadOnly            bool          `env:"MCP_READONLY" default:"false"`
 	OIDCSigningKeyPEM      string        `env:"OIDC_SIGNING_KEY_PEM"`
 	OIDCSigningKeyFile     string        `env:"OIDC_SIGNING_KEY_FILE"`
+	OIDCKeyEncryptionKey   string        `env:"OIDC_KEY_ENCRYPTION_KEY"`
+	OIDCEmailVerified      bool          `env:"OIDC_EMAIL_VERIFIED" default:"false"`
+	AllowInsecurePublicURL bool          `env:"ALLOW_INSECURE_PUBLIC_URL" default:"false"`
 }
 
 func (r *rawConfig) Validate() error {
@@ -97,25 +105,30 @@ func LoadWithEnvFile(envFile string) (*Config, error) {
 	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
 		return nil, fmt.Errorf("invalid VOUCH_PUBLIC_URL: %q", raw.PublicURL)
 	}
+	if err := validateIssuerURL(parsedURL, raw.AllowInsecurePublicURL); err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
-		ListenAddr:        raw.ListenAddr,
-		DatabaseURL:       strings.TrimSpace(raw.DatabaseURL),
-		PublicURL:         publicURL,
-		PublicHost:        strings.ToLower(parsedURL.Hostname()),
-		CookieName:        raw.CookieName,
-		CookieDomain:      strings.TrimSpace(raw.CookieDomain),
-		CookieSecure:      raw.CookieSecure,
-		SessionTTL:        raw.SessionTTL,
-		SessionSliding:    raw.SessionSliding,
-		AutoMigrate:       raw.AutoMigrate,
-		InitAdminUser:     raw.InitAdminUser,
-		InitAdminPassword: raw.InitAdminPassword,
-		SuperAdminRole:    raw.SuperAdminRole,
-		LogLevel:          strings.ToLower(strings.TrimSpace(raw.LogLevel)),
-		MCPReadOnly:       raw.MCPReadOnly,
-		OIDCSigningKeyPEM: strings.ReplaceAll(strings.TrimSpace(raw.OIDCSigningKeyPEM), `\n`, "\n"),
-		OIDCSigningKeyFile: strings.TrimSpace(raw.OIDCSigningKeyFile),
+		ListenAddr:           raw.ListenAddr,
+		DatabaseURL:          strings.TrimSpace(raw.DatabaseURL),
+		PublicURL:            publicURL,
+		PublicHost:           strings.ToLower(parsedURL.Hostname()),
+		CookieName:           raw.CookieName,
+		CookieDomain:         strings.TrimSpace(raw.CookieDomain),
+		CookieSecure:         raw.CookieSecure,
+		SessionTTL:           raw.SessionTTL,
+		SessionSliding:       raw.SessionSliding,
+		AutoMigrate:          raw.AutoMigrate,
+		InitAdminUser:        raw.InitAdminUser,
+		InitAdminPassword:    raw.InitAdminPassword,
+		SuperAdminRole:       raw.SuperAdminRole,
+		LogLevel:             strings.ToLower(strings.TrimSpace(raw.LogLevel)),
+		MCPReadOnly:          raw.MCPReadOnly,
+		OIDCSigningKeyPEM:    strings.ReplaceAll(strings.TrimSpace(raw.OIDCSigningKeyPEM), `\n`, "\n"),
+		OIDCSigningKeyFile:   strings.TrimSpace(raw.OIDCSigningKeyFile),
+		OIDCKeyEncryptionKey: strings.TrimSpace(raw.OIDCKeyEncryptionKey),
+		OIDCEmailVerified:    raw.OIDCEmailVerified,
 	}
 
 	for _, d := range raw.AllowedRedirectDomains {
@@ -156,6 +169,29 @@ func LoadWithEnvFile(envFile string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// validateIssuerURL enforces OIDC Discovery 1.0 Section 3: the issuer MUST use the https scheme with no
+// query or fragment. Plain http is only accepted for loopback hosts or when explicitly allowed.
+func validateIssuerURL(u *url.URL, allowInsecure bool) error {
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("invalid VOUCH_PUBLIC_URL %q: issuer must not contain query or fragment", u.String())
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" || allowInsecure {
+			return nil
+		}
+		if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("invalid VOUCH_PUBLIC_URL %q: OIDC issuer must use https (set VOUCH_ALLOW_INSECURE_PUBLIC_URL=true to override)", u.String())
+	default:
+		return fmt.Errorf("invalid VOUCH_PUBLIC_URL %q: unsupported scheme", u.String())
+	}
 }
 
 func (c *Config) IsTrustedProxy(ipStr string) bool {

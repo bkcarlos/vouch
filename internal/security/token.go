@@ -41,6 +41,23 @@ func HashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// IsValidPKCEValue reports whether s is a syntactically valid PKCE code_verifier / S256 code_challenge
+// (RFC 7636 Section 4.1/4.2: 43-128 characters from the unreserved set [A-Z] / [a-z] / [0-9] / "-" / "." / "_" / "~").
+func IsValidPKCEValue(s string) bool {
+	if len(s) < 43 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '.', c == '_', c == '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // VerifyPKCES256 verifies a PKCE S256 code_verifier against code_challenge in constant time.
 func VerifyPKCES256(codeVerifier, codeChallenge string) bool {
 	if len(codeVerifier) < 43 || len(codeVerifier) > 128 || codeChallenge == "" {

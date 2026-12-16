@@ -100,3 +100,53 @@ func TestComputeAtHash(t *testing.T) {
 		t.Fatalf("unexpected at_hash: %q (len=%d)", h, len(h))
 	}
 }
+
+func TestAccessTokenTypeHeader(t *testing.T) {
+	kp, err := GenerateRSASigningKey()
+	if err != nil {
+		t.Fatalf("GenerateRSASigningKey failed: %v", err)
+	}
+	keys := map[string]*rsa.PublicKey{kp.KID: kp.PublicKey}
+	now := time.Now().Unix()
+	tok, err := SignJWTWithType(kp, JWTTypeAccessToken, map[string]any{"sub": "u", "exp": now + 60})
+	if err != nil {
+		t.Fatalf("SignJWTWithType failed: %v", err)
+	}
+	_, typ, err := VerifyJWTWithType(tok, keys, false)
+	if err != nil || typ != JWTTypeAccessToken {
+		t.Fatalf("typ = %q err=%v, want at+jwt", typ, err)
+	}
+	if NormalizeJWTType("application/AT+JWT") != JWTTypeAccessToken {
+		t.Fatalf("NormalizeJWTType must strip application/ and lower-case")
+	}
+}
+
+func TestPKCEValueValidation(t *testing.T) {
+	if !IsValidPKCEValue(strings.Repeat("a", 43)) || !IsValidPKCEValue(strings.Repeat("Z9-._~", 10)) {
+		t.Fatalf("expected valid PKCE values")
+	}
+	if IsValidPKCEValue(strings.Repeat("a", 42)) || IsValidPKCEValue(strings.Repeat("a", 129)) || IsValidPKCEValue(strings.Repeat("a", 42)+"+") {
+		t.Fatalf("expected invalid PKCE values to be rejected")
+	}
+}
+
+func TestPrivateKeyPEMSealing(t *testing.T) {
+	kek := DeriveKeyEncryptionKey("correct horse battery staple")
+	sealed, err := SealPrivateKeyPEM("-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n", kek)
+	if err != nil || !IsEncryptedPEM(sealed) {
+		t.Fatalf("SealPrivateKeyPEM failed: %v (%q)", err, sealed)
+	}
+	plain, err := OpenPrivateKeyPEM(sealed, kek)
+	if err != nil || !strings.Contains(plain, "abc") {
+		t.Fatalf("OpenPrivateKeyPEM failed: %v", err)
+	}
+	if _, err := OpenPrivateKeyPEM(sealed, DeriveKeyEncryptionKey("wrong")); err == nil {
+		t.Fatalf("expected decryption with wrong KEK to fail")
+	}
+	if _, err := OpenPrivateKeyPEM(sealed, nil); !errors.Is(err, ErrKeyEncryptionKeyRequired) {
+		t.Fatalf("expected ErrKeyEncryptionKeyRequired, got %v", err)
+	}
+	if same, _ := SealPrivateKeyPEM("plain", nil); same != "plain" {
+		t.Fatalf("without KEK the PEM must be stored unchanged")
+	}
+}

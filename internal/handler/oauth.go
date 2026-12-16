@@ -46,27 +46,36 @@ func (h *Handler) OAuthAuthorizationServerMetadata(w http.ResponseWriter, _ *htt
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	pub := h.cfg.PublicURL
 	writeJSON(w, http.StatusOK, map[string]any{
-		"issuer":                                pub,
-		"authorization_endpoint":                pub + "/oauth/authorize",
-		"token_endpoint":                        pub + "/oauth/token",
-		"userinfo_endpoint":                     pub + "/oauth/userinfo",
-		"jwks_uri":                              pub + "/.well-known/jwks.json",
-		"registration_endpoint":                 pub + "/oauth/register",
-		"revocation_endpoint":                   pub + "/oauth/revoke",
-		"end_session_endpoint":                  pub + "/oauth/logout",
-		"response_types_supported":              []string{"code"},
-		"response_modes_supported":              []string{"query"},
-		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
-		"subject_types_supported":               []string{"public"},
-		"id_token_signing_alg_values_supported": []string{"RS256"},
-		"code_challenge_methods_supported":      []string{"S256"},
-		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post", "none"},
-		"scopes_supported":                      []string{"openid", "profile", "email", "roles", "groups", "offline_access", "auditor", "operator", "admin"},
+		"issuer":                                     pub,
+		"authorization_endpoint":                     pub + "/oauth/authorize",
+		"token_endpoint":                             pub + "/oauth/token",
+		"userinfo_endpoint":                          pub + "/oauth/userinfo",
+		"jwks_uri":                                   pub + "/.well-known/jwks.json",
+		"registration_endpoint":                      pub + "/oauth/register",
+		"revocation_endpoint":                        pub + "/oauth/revoke",
+		"end_session_endpoint":                       pub + "/oauth/logout",
+		"response_types_supported":                   []string{"code"},
+		"response_modes_supported":                   []string{"query"},
+		"grant_types_supported":                      []string{"authorization_code", "refresh_token"},
+		"subject_types_supported":                    []string{"public"},
+		"id_token_signing_alg_values_supported":      []string{"RS256"},
+		"code_challenge_methods_supported":           []string{"S256"},
+		"token_endpoint_auth_methods_supported":      []string{"client_secret_basic", "client_secret_post", "none"},
+		"revocation_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post", "none"},
+		"scopes_supported":                           []string{"openid", "profile", "email", "roles", "groups", "offline_access", "auditor", "operator", "admin"},
+		"prompt_values_supported":                    []string{"none", "login", "consent", "select_account"},
+		"acr_values_supported":                       []string{"1"},
+		"claim_types_supported":                      []string{"normal"},
 		"claims_supported": []string{
-			"iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "at_hash",
+			"iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "at_hash", "acr", "amr",
 			"preferred_username", "name", "updated_at", "email", "email_verified",
 			"roles", "groups", "app_code", "app_role",
 		},
+		// Discovery 1.0 defaults request_uri_parameter_supported to true when omitted: declare explicitly.
+		"request_parameter_supported":                    false,
+		"request_uri_parameter_supported":                false,
+		"claims_parameter_supported":                     false,
+		"authorization_response_iss_parameter_supported": true, // RFC 9207
 	})
 }
 
@@ -88,10 +97,25 @@ func (h *Handler) OIDCJWKS(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// OAuthAuthorize handles GET /oauth/authorize for both OIDC Core 1.0 and MCP OAuth 2.1.
+// OAuthAuthorize handles GET & POST /oauth/authorize for both OIDC Core 1.0 and MCP OAuth 2.1.
 // When interactive consent or error presentation is needed, it delegates to spaFallback to render OAuthAuthorizeView.
 func (h *Handler) OAuthAuthorize(spaFallback http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// OIDC Core 3.1.2.1: the authorization endpoint MUST support POST. Normalize to a top-level GET so that the
+		// SPA / login round-trips keep the parameters and the SameSite=Lax session cookie is sent.
+		if r.Method == http.MethodPost {
+			if err := r.ParseForm(); err != nil {
+				writeOAuthErr(w, http.StatusBadRequest, "invalid_request", "failed to parse form body")
+				return
+			}
+			merged := r.URL.Query()
+			for k, v := range r.PostForm {
+				merged[k] = v
+			}
+			http.Redirect(w, r, "/oauth/authorize?"+merged.Encode(), http.StatusSeeOther)
+			return
+		}
+
 		renderSPA := func() {
 			if spaFallback != nil {
 				spaFallback.ServeHTTP(w, r)
@@ -118,6 +142,21 @@ func (h *Handler) OAuthAuthorize(spaFallback http.Handler) http.HandlerFunc {
 			Prompt:              q.Get("prompt"),
 			MaxAge:              q.Get("max_age"),
 			Resource:            q.Get("resource"),
+			IDTokenHint:         q.Get("id_token_hint"),
+			LoginHint:           q.Get("login_hint"),
+			Request:             q.Get("request"),
+			RequestURI:          q.Get("request_uri"),
+			Registration:        q.Get("registration"),
+		}
+
+		// redirectErr sends an authorization error response to the (already validated) redirect_uri.
+		redirectErr := func(code, desc string) bool {
+			target, err := service.BuildOAuthErrorRedirect(params.RedirectURI, h.cfg.PublicURL, code, desc, params.State)
+			if err != nil {
+				return false
+			}
+			http.Redirect(w, r, target, http.StatusFound)
+			return true
 		}
 
 		client, err := h.svc.ValidateOAuthAuthorizeParams(r.Context(), params)
@@ -127,18 +166,14 @@ func (h *Handler) OAuthAuthorize(spaFallback http.Handler) http.HandlerFunc {
 				renderSPA()
 				return
 			}
-			errCode := "invalid_request"
-			switch {
-			case errors.Is(err, service.ErrOAuthUnsupportedRespType):
-				errCode = "unsupported_response_type"
-			case errors.Is(err, service.ErrOAuthInvalidScope):
-				errCode = "invalid_scope"
+			code := service.OAuthErrorCode(err)
+			desc := oauthErrDescription(code, err)
+			if code == "server_error" {
+				h.logger.Error("oauth authorize validation failed", "client_id", client.ClientID, "err", err)
 			}
-			if target, buildErr := service.BuildOAuthErrorRedirect(params.RedirectURI, errCode, err.Error(), params.State); buildErr == nil {
-				http.Redirect(w, r, target, http.StatusFound)
-				return
+			if !redirectErr(code, desc) {
+				renderSPA()
 			}
-			renderSPA()
 			return
 		}
 
@@ -146,6 +181,7 @@ func (h *Handler) OAuthAuthorize(spaFallback http.Handler) http.HandlerFunc {
 		promptNone := containsString(promptParts, "none")
 		promptLogin := containsString(promptParts, "login")
 		promptConsent := containsString(promptParts, "consent")
+		promptSelectAccount := containsString(promptParts, "select_account")
 		maxAgeSec, hasMaxAge, _ := service.ParseMaxAge(params.MaxAge)
 
 		swu, _, authErr := h.svc.AuthenticateSession(r.Context(), h.readSessionCookie(r))
@@ -155,25 +191,39 @@ func (h *Handler) OAuthAuthorize(spaFallback http.Handler) http.HandlerFunc {
 			return
 		}
 
-		needsReauth := promptLogin
+		// prompt=select_account is served by the login screen, where the End-User may sign in with another account.
+		needsReauth := promptLogin || promptSelectAccount
 		if !needsReauth && swu != nil && hasMaxAge {
 			if time.Since(swu.Session.CreatedAt) > time.Duration(maxAgeSec)*time.Second {
 				needsReauth = true
 			}
 		}
 
+		// OIDC Core 3.1.2.1: the End-User identified by id_token_hint must be the one currently signed in.
+		hintMismatch := false
+		if swu != nil && strings.TrimSpace(params.IDTokenHint) != "" && client.ClientType == model.OAuthClientTypeOIDC {
+			if claims, hintErr := h.svc.VerifyIDTokenHint(r.Context(), params.IDTokenHint); hintErr == nil {
+				if sub, _ := claims["sub"].(string); sub != swu.User.ID.String() {
+					hintMismatch = true
+					needsReauth = true
+				}
+			}
+		}
+
 		if swu == nil || needsReauth {
 			if promptNone {
-				if target, buildErr := service.BuildOAuthErrorRedirect(params.RedirectURI, "login_required", "User authentication is required", params.State); buildErr == nil {
-					http.Redirect(w, r, target, http.StatusFound)
+				if redirectErr("login_required", "End-User authentication is required") {
 					return
 				}
 			}
-			returnURL := buildPostLoginAuthorizeURL(r.URL, promptLogin)
+			returnURL := buildPostLoginAuthorizeURL(r.URL, promptLogin || promptSelectAccount, hintMismatch)
 			loginQ := url.Values{}
 			loginQ.Set("redirect", returnURL)
 			if needsReauth {
 				loginQ.Set("reauth", "1")
+			}
+			if hint := strings.TrimSpace(params.LoginHint); hint != "" && len(hint) <= 255 {
+				loginQ.Set("login_hint", hint)
 			}
 			http.Redirect(w, r, "/login?"+loginQ.Encode(), http.StatusFound)
 			return
@@ -184,13 +234,14 @@ func (h *Handler) OAuthAuthorize(spaFallback http.Handler) http.HandlerFunc {
 			_, _, allowed, accessErr := h.svc.ResolveUserOIDCAppAccess(r.Context(), &swu.User, client)
 			if accessErr != nil {
 				h.logger.Error("oidc app access check failed", "client_id", client.ClientID, "err", accessErr)
-				renderSPA()
+				if !redirectErr("server_error", "internal server error") {
+					renderSPA()
+				}
 				return
 			}
 			if !allowed {
 				if promptNone {
-					if target, buildErr := service.BuildOAuthErrorRedirect(params.RedirectURI, "access_denied", "User does not have access to this application", params.State); buildErr == nil {
-						http.Redirect(w, r, target, http.StatusFound)
+					if redirectErr("access_denied", "User does not have access to this application") {
 						return
 					}
 				}
@@ -204,11 +255,17 @@ func (h *Handler) OAuthAuthorize(spaFallback http.Handler) http.HandlerFunc {
 					r.Context(), &swu.User, params, "", swu.Session.CreatedAt, h.clientIP(r), r.UserAgent(),
 				)
 				if appErr != nil {
-					if target, buildErr := service.BuildOAuthErrorRedirect(params.RedirectURI, "server_error", appErr.Error(), params.State); buildErr == nil {
-						http.Redirect(w, r, target, http.StatusFound)
-						return
+					code := service.OAuthErrorCode(appErr)
+					if errors.Is(appErr, service.ErrNoAppPermission) {
+						code = "access_denied"
 					}
-					renderSPA()
+					desc := oauthErrDescription(code, appErr)
+					if code == "server_error" {
+						h.logger.Error("oauth authorize approval failed", "client_id", client.ClientID, "err", appErr)
+					}
+					if !redirectErr(code, desc) {
+						renderSPA()
+					}
 					return
 				}
 				http.Redirect(w, r, redirectURL, http.StatusFound)
@@ -216,8 +273,7 @@ func (h *Handler) OAuthAuthorize(spaFallback http.Handler) http.HandlerFunc {
 			}
 
 			if promptNone {
-				if target, buildErr := service.BuildOAuthErrorRedirect(params.RedirectURI, "consent_required", "User consent is required", params.State); buildErr == nil {
-					http.Redirect(w, r, target, http.StatusFound)
+				if redirectErr("consent_required", "User consent is required") {
 					return
 				}
 			}
@@ -227,8 +283,7 @@ func (h *Handler) OAuthAuthorize(spaFallback http.Handler) http.HandlerFunc {
 
 		// MCP OAuth 2.1 client always requires explicit role consent UI.
 		if promptNone {
-			if target, buildErr := service.BuildOAuthErrorRedirect(params.RedirectURI, "consent_required", "User consent is required", params.State); buildErr == nil {
-				http.Redirect(w, r, target, http.StatusFound)
+			if redirectErr("consent_required", "User consent is required") {
 				return
 			}
 		}
@@ -236,13 +291,26 @@ func (h *Handler) OAuthAuthorize(spaFallback http.Handler) http.HandlerFunc {
 	}
 }
 
-func buildPostLoginAuthorizeURL(orig *url.URL, stripPromptLogin bool) string {
+// oauthErrDescription returns a client-safe error_description: internal errors are never exposed.
+func oauthErrDescription(code string, err error) string {
+	if code == "server_error" || err == nil {
+		return "internal server error"
+	}
+	msg := err.Error()
+	msg = strings.TrimPrefix(msg, code+": ")
+	return msg
+}
+
+// buildPostLoginAuthorizeURL rebuilds the authorize URL to resume after (re-)authentication.
+// prompt=login / select_account are removed (they are satisfied by the fresh login) to avoid redirect loops,
+// as is a mismatching id_token_hint once the End-User has explicitly chosen an account.
+func buildPostLoginAuthorizeURL(orig *url.URL, stripLoginPrompts, stripIDTokenHint bool) string {
 	q := orig.Query()
-	if stripPromptLogin {
+	if stripLoginPrompts {
 		parts := strings.Fields(q.Get("prompt"))
 		kept := make([]string, 0, len(parts))
 		for _, p := range parts {
-			if p != "login" {
+			if p != "login" && p != "select_account" {
 				kept = append(kept, p)
 			}
 		}
@@ -251,6 +319,9 @@ func buildPostLoginAuthorizeURL(orig *url.URL, stripPromptLogin bool) string {
 		} else {
 			q.Set("prompt", strings.Join(kept, " "))
 		}
+	}
+	if stripIDTokenHint {
+		q.Del("id_token_hint")
 	}
 	encoded := q.Encode()
 	if encoded == "" {
@@ -268,12 +339,15 @@ func containsString(list []string, target string) bool {
 	return false
 }
 
-// OAuthRegister implements RFC 7591 Dynamic Client Registration (`POST /oauth/register`).
+// OAuthRegister implements RFC 7591 Dynamic Client Registration (`POST /oauth/register`) for MCP clients.
 func (h *Handler) OAuthRegister(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	var req struct {
 		ClientName              string   `json:"client_name"`
 		RedirectURIs            []string `json:"redirect_uris"`
 		TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+		GrantTypes              []string `json:"grant_types"`
+		ResponseTypes           []string `json:"response_types"`
 	}
 	defer r.Body.Close()
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
@@ -285,9 +359,17 @@ func (h *Handler) OAuthRegister(w http.ResponseWriter, r *http.Request) {
 		ClientName:              req.ClientName,
 		RedirectURIs:            req.RedirectURIs,
 		TokenEndpointAuthMethod: req.TokenEndpointAuthMethod,
+		GrantTypes:              req.GrantTypes,
+		ResponseTypes:           req.ResponseTypes,
 	})
 	if err != nil {
-		writeOAuthErr(w, http.StatusBadRequest, "invalid_client_metadata", err.Error())
+		code := service.OAuthErrorCode(err)
+		if code == "server_error" {
+			h.logger.Error("oauth client registration failed", "err", err)
+			writeOAuthErr(w, http.StatusInternalServerError, code, oauthErrDescription(code, err))
+			return
+		}
+		writeOAuthErr(w, http.StatusBadRequest, code, oauthErrDescription(code, err))
 		return
 	}
 
@@ -295,7 +377,7 @@ func (h *Handler) OAuthRegister(w http.ResponseWriter, r *http.Request) {
 		"client_id":                  c.ClientID,
 		"client_name":                c.ClientName,
 		"redirect_uris":              c.RedirectURIs,
-		"grant_types":                []string{"authorization_code", "refresh_token"},
+		"grant_types":                c.GrantTypes,
 		"response_types":             []string{"code"},
 		"token_endpoint_auth_method": c.TokenEndpointAuthMethod,
 		"client_id_issued_at":        c.CreatedAt.Unix(),
@@ -391,25 +473,47 @@ func (h *Handler) OAuthConsentDecision(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, map[string]string{"redirect_url": redirectURL})
 }
 
-func extractClientCredentials(r *http.Request, bodyClientID, bodyClientSecret string) (clientID, clientSecret string, usedBasic bool) {
-	clientID = bodyClientID
-	clientSecret = bodyClientSecret
+// extractClientCredentials resolves client authentication per RFC 6749 Section 2.3. Using more than one
+// authentication method in the same request is rejected (Section 2.3: "MUST NOT use more than one").
+func extractClientCredentials(r *http.Request, bodyClientID, bodyClientSecret string) (service.ClientCredentials, error) {
+	bodyClientID = strings.TrimSpace(bodyClientID)
 	if basicUser, basicPass, ok := r.BasicAuth(); ok {
-		usedBasic = true
+		if bodyClientSecret != "" {
+			return service.ClientCredentials{}, errors.New("multiple client authentication methods are not allowed")
+		}
+		// RFC 6749 2.3.1: credentials are application/x-www-form-urlencoded before Basic encoding.
 		if unesc, err := url.QueryUnescape(basicUser); err == nil {
 			basicUser = unesc
 		}
 		if unesc, err := url.QueryUnescape(basicPass); err == nil {
 			basicPass = unesc
 		}
-		if clientID == "" {
-			clientID = basicUser
+		if bodyClientID != "" && bodyClientID != basicUser {
+			return service.ClientCredentials{}, errors.New("client_id does not match the authenticated client")
 		}
-		if clientSecret == "" {
-			clientSecret = basicPass
-		}
+		return service.ClientCredentials{ClientID: basicUser, ClientSecret: basicPass, Method: model.OAuthAuthMethodClientSecretBasic}, nil
 	}
-	return clientID, clientSecret, usedBasic
+	if bodyClientSecret != "" {
+		return service.ClientCredentials{ClientID: bodyClientID, ClientSecret: bodyClientSecret, Method: model.OAuthAuthMethodClientSecretPost}, nil
+	}
+	return service.ClientCredentials{ClientID: bodyClientID, Method: model.OAuthAuthMethodNone}, nil
+}
+
+// writeOAuthEndpointErr writes an RFC 6749 Section 5.2 error response, hiding internal error details.
+func (h *Handler) writeOAuthEndpointErr(w http.ResponseWriter, err error, creds service.ClientCredentials, endpoint string) {
+	code := service.OAuthErrorCode(err)
+	status := http.StatusBadRequest
+	switch code {
+	case "invalid_client":
+		if creds.Method == model.OAuthAuthMethodClientSecretBasic {
+			status = http.StatusUnauthorized
+			w.Header().Set("WWW-Authenticate", `Basic realm="vouch"`)
+		}
+	case "server_error":
+		status = http.StatusInternalServerError
+		h.logger.Error("oauth endpoint internal error", "endpoint", endpoint, "client_id", creds.ClientID, "err", err)
+	}
+	writeOAuthErr(w, status, code, oauthErrDescription(code, err))
 }
 
 // OAuthToken handles POST /oauth/token (authorization_code & refresh_token for both OIDC and MCP OAuth 2.1).
@@ -418,7 +522,7 @@ func (h *Handler) OAuthToken(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 
-	var grantType, clientID, clientSecret, code, redirectURI, codeVerifier, refreshToken string
+	var grantType, clientID, clientSecret, code, redirectURI, codeVerifier, refreshToken, scope string
 
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.Contains(ct, "application/json") {
@@ -430,6 +534,7 @@ func (h *Handler) OAuthToken(w http.ResponseWriter, r *http.Request) {
 			RedirectURI  string `json:"redirect_uri"`
 			CodeVerifier string `json:"code_verifier"`
 			RefreshToken string `json:"refresh_token"`
+			Scope        string `json:"scope"`
 		}
 		defer r.Body.Close()
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
@@ -443,21 +548,28 @@ func (h *Handler) OAuthToken(w http.ResponseWriter, r *http.Request) {
 		redirectURI = body.RedirectURI
 		codeVerifier = body.CodeVerifier
 		refreshToken = body.RefreshToken
+		scope = body.Scope
 	} else {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		if err := r.ParseForm(); err != nil {
 			writeOAuthErr(w, http.StatusBadRequest, "invalid_request", "failed to parse form body")
 			return
 		}
-		grantType = r.FormValue("grant_type")
-		clientID = r.FormValue("client_id")
-		clientSecret = r.FormValue("client_secret")
-		code = r.FormValue("code")
-		redirectURI = r.FormValue("redirect_uri")
-		codeVerifier = r.FormValue("code_verifier")
-		refreshToken = r.FormValue("refresh_token")
+		grantType = r.PostFormValue("grant_type")
+		clientID = r.PostFormValue("client_id")
+		clientSecret = r.PostFormValue("client_secret")
+		code = r.PostFormValue("code")
+		redirectURI = r.PostFormValue("redirect_uri")
+		codeVerifier = r.PostFormValue("code_verifier")
+		refreshToken = r.PostFormValue("refresh_token")
+		scope = r.PostFormValue("scope")
 	}
 
-	clientID, clientSecret, usedBasic := extractClientCredentials(r, clientID, clientSecret)
+	creds, credErr := extractClientCredentials(r, clientID, clientSecret)
+	if credErr != nil {
+		writeOAuthErr(w, http.StatusBadRequest, "invalid_request", credErr.Error())
+		return
+	}
 
 	var (
 		res *service.OAuthTokenResponse
@@ -465,27 +577,19 @@ func (h *Handler) OAuthToken(w http.ResponseWriter, r *http.Request) {
 	)
 	switch grantType {
 	case "authorization_code":
-		res, err = h.svc.ExchangeOAuthAuthorizationCode(r.Context(), clientID, clientSecret, code, redirectURI, codeVerifier, h.clientIP(r), r.UserAgent())
+		res, err = h.svc.ExchangeOAuthAuthorizationCode(r.Context(), creds, code, redirectURI, codeVerifier, h.clientIP(r), r.UserAgent())
 	case "refresh_token":
-		res, err = h.svc.RefreshOAuthToken(r.Context(), clientID, clientSecret, refreshToken, h.clientIP(r), r.UserAgent())
+		res, err = h.svc.RefreshOAuthToken(r.Context(), creds, refreshToken, scope, h.clientIP(r), r.UserAgent())
+	case "":
+		writeOAuthErr(w, http.StatusBadRequest, "invalid_request", "missing grant_type")
+		return
 	default:
 		writeOAuthErr(w, http.StatusBadRequest, "unsupported_grant_type", "only authorization_code and refresh_token are supported")
 		return
 	}
 
 	if err != nil {
-		status := http.StatusBadRequest
-		codeStr := "invalid_grant"
-		if errors.Is(err, service.ErrOAuthInvalidReq) {
-			codeStr = "invalid_request"
-		} else if errors.Is(err, service.ErrOAuthInvalidClient) {
-			codeStr = "invalid_client"
-			if usedBasic {
-				status = http.StatusUnauthorized
-				w.Header().Set("WWW-Authenticate", `Basic realm="vouch"`)
-			}
-		}
-		writeOAuthErr(w, status, codeStr, err.Error())
+		h.writeOAuthEndpointErr(w, err, creds, "token")
 		return
 	}
 
@@ -506,22 +610,27 @@ func (h *Handler) OIDCUserInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if rawToken == "" && r.Method == http.MethodPost {
 		_ = r.ParseForm()
-		rawToken = strings.TrimSpace(r.FormValue("access_token"))
+		rawToken = strings.TrimSpace(r.PostFormValue("access_token"))
 	}
 	if rawToken == "" {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="vouch", error="invalid_token", error_description="missing access token"`)
+		// RFC 6750 3.1: no error code when the request lacks any authentication information.
+		w.Header().Set("WWW-Authenticate", `Bearer realm="vouch"`)
 		writeOAuthErr(w, http.StatusUnauthorized, "invalid_token", "missing bearer access token")
 		return
 	}
 
 	claims, err := h.svc.GetOIDCUserInfo(r.Context(), rawToken)
 	if err != nil {
-		if errors.Is(err, service.ErrOIDCInvalidToken) {
+		switch {
+		case errors.Is(err, service.ErrOIDCInvalidToken):
 			w.Header().Set("WWW-Authenticate", `Bearer realm="vouch", error="invalid_token", error_description="access token is invalid or expired"`)
 			writeOAuthErr(w, http.StatusUnauthorized, "invalid_token", "access token is invalid, expired, or revoked")
-			return
+		case errors.Is(err, service.ErrOIDCInsufficientScope):
+			w.Header().Set("WWW-Authenticate", `Bearer realm="vouch", error="insufficient_scope", scope="openid"`)
+			writeOAuthErr(w, http.StatusForbidden, "insufficient_scope", "access token does not carry the openid scope")
+		default:
+			h.handleServiceErr(w, err)
 		}
-		h.handleServiceErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, claims)
@@ -551,64 +660,145 @@ func (h *Handler) OAuthRevoke(w http.ResponseWriter, r *http.Request) {
 		clientID = body.ClientID
 		clientSecret = body.ClientSecret
 	} else {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		if err := r.ParseForm(); err != nil {
 			writeOAuthErr(w, http.StatusBadRequest, "invalid_request", "failed to parse form body")
 			return
 		}
-		token = r.FormValue("token")
-		hint = r.FormValue("token_type_hint")
-		clientID = r.FormValue("client_id")
-		clientSecret = r.FormValue("client_secret")
+		token = r.PostFormValue("token")
+		hint = r.PostFormValue("token_type_hint")
+		clientID = r.PostFormValue("client_id")
+		clientSecret = r.PostFormValue("client_secret")
 	}
 
-	clientID, clientSecret, usedBasic := extractClientCredentials(r, clientID, clientSecret)
-	if err := h.svc.RevokeOAuthToken(r.Context(), clientID, clientSecret, token, hint); err != nil {
-		if errors.Is(err, service.ErrOAuthInvalidClient) {
-			status := http.StatusBadRequest
-			if usedBasic {
-				status = http.StatusUnauthorized
-				w.Header().Set("WWW-Authenticate", `Basic realm="vouch"`)
-			}
-			writeOAuthErr(w, status, "invalid_client", err.Error())
-			return
-		}
-		writeOAuthErr(w, http.StatusInternalServerError, "server_error", "failed to revoke token")
+	creds, credErr := extractClientCredentials(r, clientID, clientSecret)
+	if credErr != nil {
+		writeOAuthErr(w, http.StatusBadRequest, "invalid_request", credErr.Error())
+		return
+	}
+	if err := h.svc.RevokeOAuthToken(r.Context(), creds, token, hint); err != nil {
+		h.writeOAuthEndpointErr(w, err, creds, "revoke")
 		return
 	}
 	w.WriteHeader(http.StatusOK)
 }
 
+func logoutRequestFromValues(v url.Values) service.OIDCLogoutRequest {
+	return service.OIDCLogoutRequest{
+		IDTokenHint:           v.Get("id_token_hint"),
+		ClientID:              v.Get("client_id"),
+		PostLogoutRedirectURI: v.Get("post_logout_redirect_uri"),
+		State:                 v.Get("state"),
+	}
+}
+
 // OIDCEndSession implements OpenID Connect RP-Initiated Logout 1.0 (`GET/POST /oauth/logout`).
+//
+// The End-User is logged out without interaction only when a valid id_token_hint identifies the current
+// End-User. Otherwise the End-User is asked to confirm on the SPA logout screen, which prevents
+// cross-site logout CSRF (RP-Initiated Logout 1.0 Section 2 / 6).
 func (h *Handler) OIDCEndSession(w http.ResponseWriter, r *http.Request) {
-	var idTokenHint, postLogoutURI, state, clientID string
+	// RPs typically POST cross-site; SameSite=Lax session cookies are not sent on such requests.
+	// Re-issue as a top-level GET (303) so the OP session is visible.
 	if r.Method == http.MethodPost {
-		_ = r.ParseForm()
-		idTokenHint = r.FormValue("id_token_hint")
-		postLogoutURI = r.FormValue("post_logout_redirect_uri")
-		state = r.FormValue("state")
-		clientID = r.FormValue("client_id")
-	} else {
-		q := r.URL.Query()
-		idTokenHint = q.Get("id_token_hint")
-		postLogoutURI = q.Get("post_logout_redirect_uri")
-		state = q.Get("state")
-		clientID = q.Get("client_id")
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		if err := r.ParseForm(); err != nil {
+			writeOAuthErr(w, http.StatusBadRequest, "invalid_request", "failed to parse form body")
+			return
+		}
+		merged := r.URL.Query()
+		for k, v := range r.PostForm {
+			merged[k] = v
+		}
+		target := "/oauth/logout"
+		if enc := merged.Encode(); enc != "" {
+			target += "?" + enc
+		}
+		http.Redirect(w, r, target, http.StatusSeeOther)
+		return
 	}
 
-	if h.svc != nil {
-		if swu, _, err := h.svc.AuthenticateSession(r.Context(), h.readSessionCookie(r)); err == nil && swu != nil {
-			_ = h.svc.Logout(r.Context(), swu, h.clientIP(r), r.UserAgent())
+	w.Header().Set("Cache-Control", "no-store")
+	q := r.URL.Query()
+	if h.svc == nil {
+		h.clearSessionCookie(w)
+		http.Redirect(w, r, "/login", http.StatusFound)
+		return
+	}
+
+	req := logoutRequestFromValues(q)
+	decision := h.svc.ResolveOIDCLogout(r.Context(), req)
+	target := "/login"
+	if decision.RedirectURL != "" {
+		target = decision.RedirectURL
+	}
+
+	swu, _, err := h.svc.AuthenticateSession(r.Context(), h.readSessionCookie(r))
+	if err != nil {
+		h.logger.Error("end_session session check failed", "err", err)
+	}
+	if err != nil || swu == nil {
+		// Not signed in at the OP: nothing to terminate.
+		h.clearSessionCookie(w)
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
+
+	if decision.HintValid && decision.HintSubject == swu.User.ID.String() {
+		_ = h.svc.Logout(r.Context(), swu, h.clientIP(r), r.UserAgent())
+		h.clearSessionCookie(w)
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
+
+	confirmQ := url.Values{}
+	for _, k := range []string{"id_token_hint", "client_id", "post_logout_redirect_uri", "state"} {
+		if v := q.Get(k); v != "" {
+			confirmQ.Set(k, v)
 		}
+	}
+	confirmURL := "/logout"
+	if enc := confirmQ.Encode(); enc != "" {
+		confirmURL += "?" + enc
+	}
+	http.Redirect(w, r, confirmURL, http.StatusFound)
+}
+
+// OIDCLogoutInfo handles GET /api/oauth/logout for the logout confirmation screen.
+func (h *Handler) OIDCLogoutInfo(w http.ResponseWriter, r *http.Request) {
+	info := h.svc.GetOIDCLogoutInfo(r.Context(), logoutRequestFromValues(r.URL.Query()))
+	writeData(w, http.StatusOK, info)
+}
+
+// OIDCLogoutConfirm handles POST /api/oauth/logout after explicit End-User confirmation (same-origin only).
+func (h *Handler) OIDCLogoutConfirm(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDTokenHint           string `json:"id_token_hint"`
+		ClientID              string `json:"client_id"`
+		PostLogoutRedirectURI string `json:"post_logout_redirect_uri"`
+		State                 string `json:"state"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "请求体 JSON 格式错误")
+		return
+	}
+	decision := h.svc.ResolveOIDCLogout(r.Context(), service.OIDCLogoutRequest{
+		IDTokenHint:           req.IDTokenHint,
+		ClientID:              req.ClientID,
+		PostLogoutRedirectURI: req.PostLogoutRedirectURI,
+		State:                 req.State,
+	})
+	swu := currentSession(r)
+	if err := h.svc.Logout(r.Context(), swu, h.clientIP(r), r.UserAgent()); err != nil {
+		h.handleServiceErr(w, err)
+		return
 	}
 	h.clearSessionCookie(w)
-
 	target := "/login"
-	if h.svc != nil {
-		if validated := h.svc.ResolveOIDCLogoutRedirect(r.Context(), idTokenHint, clientID, postLogoutURI, state); validated != "" {
-			target = validated
-		}
+	if decision.RedirectURL != "" {
+		target = decision.RedirectURL
 	}
-	http.Redirect(w, r, target, http.StatusFound)
+	writeData(w, http.StatusOK, map[string]string{"redirect_url": target})
 }
 
 func writeOAuthErr(w http.ResponseWriter, status int, errCode, desc string) {

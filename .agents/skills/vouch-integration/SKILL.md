@@ -75,7 +75,7 @@ Vouch 是标准的 **OpenID Connect 1.0 Provider (IdP)**，通过通用 OIDC 协
 | 配置项 | 说明 |
 | --- | --- |
 | `client_id` | 默认复用应用 `code`（如 `grafana`），创建后锁定 |
-| `token_endpoint_auth_method` | 服务端应用选 `client_secret_basic`（默认，同时兼容 Basic 与 POST Body 提交 Secret）或 `client_secret_post`；纯前端 SPA / 移动端选 `none`（自动强制 PKCE `S256`） |
+| `token_endpoint_auth_method` | 服务端应用选 `client_secret_basic`（默认）或 `client_secret_post`（机密客户端兼容 Basic 与 POST Body 提交 Secret，但不允许同一请求同时使用两种方式）；纯前端 SPA / 移动端选 `none`（自动强制 PKCE `S256`） |
 | `access_mode` | `restricted`（仅授权用户或超管可登录，无权限者在 `/oauth/authorize` 与刷新令牌时均会被拒绝）；`authenticated`（任意活跃用户可登，注入 `default_role`）；`public`（公开访问） |
 | `allowed_scopes` | 默认启用 `openid`、`profile`、`email`、`roles`、`groups`、`offline_access` |
 | `skip_consent` | 内部可信应用建议设为 `true`：已登录用户访问 `/oauth/authorize` 时服务端直接 302 回调，无授权确认页闪烁 |
@@ -104,7 +104,7 @@ Vouch 是标准的 **OpenID Connect 1.0 Provider (IdP)**，通过通用 OIDC 协
 | --- | --- | --- |
 | `openid` | `iss`, `sub`, `aud`, `exp`, `iat`, `auth_time`, `nonce`, `at_hash` | **`sub` 为用户不可变 UUID，推荐作为业务库用户主键/外键**（改用户名或邮箱也不变） |
 | `profile` | `preferred_username`, `name`, `updated_at`（外加 `app_code`, `app_role`） | `preferred_username` 为 ASCII 用户名，`name` 为展示名（无需任何 URL 解码） |
-| `email` | `email`, `email_verified` | 仅当用户在 Vouch 中配置了邮箱时输出 |
+| `email` | `email`, `email_verified` | 仅当用户在 Vouch 中配置了邮箱时输出；`email_verified` 默认 `false`（运维设置 `VOUCH_OIDC_EMAIL_VERIFIED=true` 后为 `true`），不要仅凭邮箱自动关联已有账号 |
 | `roles` / `groups` | `roles`, `groups`, `app_code`, `app_role` | `roles` 与 `groups` 均为用户的 Vouch 全局角色代码数组（如 `["super_admin", "dev"]`）；`app_role` 为该用户在当前应用内生效的单一最高权限角色（如 `admin` / `editor` / `user`） |
 | `offline_access` | 签发可轮换 `refresh_token` | 需在请求 `scope` 中包含 `offline_access` 且应用启用了 `refresh_token` |
 
@@ -114,6 +114,7 @@ Vouch 是标准的 **OpenID Connect 1.0 Provider (IdP)**，通过通用 OIDC 协
 <VOUCH_PUBLIC_URL>/oauth/logout?id_token_hint=<id_token>&post_logout_redirect_uri=<encoded_uri>&state=<optional_state>
 ```
 - `post_logout_redirect_uri` 必须在 Vouch 该应用的「登出回调地址」列表中精确匹配，否则 Vouch 会安全回退至 `/login`（防 Open Redirect）。
+- **强烈建议携带 `id_token_hint`**：带有效 `id_token_hint` 时 Vouch 直接登出并回跳；仅带 `client_id`（或都不带）时，Vouch 会先展示「确认退出」页面（防 Logout CSRF）。`client_id` 与 `id_token_hint` 同时出现时必须一致。
 - 若无需退出整个 Vouch 会话，仅需撤销客户端令牌，可在后端调用 `POST <VOUCH_PUBLIC_URL>/oauth/revoke`（携带 `token` 与客户端凭证）。
 
 ---

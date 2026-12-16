@@ -44,14 +44,35 @@ func (r *Repository) CreateOIDCSigningKey(ctx context.Context, k *model.OIDCSign
 	).Scan(&k.ID, &k.CreatedAt)
 }
 
+// RetireOIDCSigningKey removes a signing key from the published JWKS.
+func (r *Repository) RetireOIDCSigningKey(ctx context.Context, kid string) error {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE oidc_signing_keys
+		SET is_active = FALSE, retired_at = NOW()
+		WHERE kid = $1 AND is_active = TRUE`, kid)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateOIDCSigningKeyPrivatePEM replaces the stored private key material (e.g. after sealing it with a KEK).
+func (r *Repository) UpdateOIDCSigningKeyPrivatePEM(ctx context.Context, kid, privateKeyPEM string) error {
+	_, err := r.pool.Exec(ctx, `UPDATE oidc_signing_keys SET private_key_pem = $2 WHERE kid = $1`, kid, privateKeyPEM)
+	return err
+}
+
 // ---------- OIDC Access Tokens ----------
 
 func (r *Repository) CreateOIDCAccessToken(ctx context.Context, t *model.OIDCAccessToken) error {
 	return r.pool.QueryRow(ctx, `
-		INSERT INTO oidc_access_tokens (token_hash, client_id, user_id, scope, expires_at)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO oidc_access_tokens (token_hash, client_id, user_id, grant_id, scope, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING id, created_at`,
-		t.TokenHash, t.ClientID, t.UserID, t.Scope, t.ExpiresAt,
+		t.TokenHash, t.ClientID, t.UserID, t.GrantID, t.Scope, t.ExpiresAt,
 	).Scan(&t.ID, &t.CreatedAt)
 }
 
@@ -59,7 +80,7 @@ func (r *Repository) GetActiveOIDCAccessTokenWithUser(ctx context.Context, token
 	res := &model.OIDCAccessTokenWithUser{}
 	var rawRoles []byte
 	err := r.pool.QueryRow(ctx, `
-		SELECT t.id, t.token_hash, t.client_id, t.user_id, t.scope, t.expires_at, t.created_at,
+		SELECT t.id, t.token_hash, t.client_id, t.user_id, t.grant_id, t.scope, t.expires_at, t.created_at,
 		       u.id, u.username, u.email, u.display_name, u.status,
 		       `+userRolesSubquery+`,
 		       u.last_login_at, u.created_at, u.updated_at
@@ -67,7 +88,7 @@ func (r *Repository) GetActiveOIDCAccessTokenWithUser(ctx context.Context, token
 		JOIN users u ON u.id = t.user_id
 		WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND t.expires_at > NOW()`, tokenHash,
 	).Scan(
-		&res.Token.ID, &res.Token.TokenHash, &res.Token.ClientID, &res.Token.UserID, &res.Token.Scope, &res.Token.ExpiresAt, &res.Token.CreatedAt,
+		&res.Token.ID, &res.Token.TokenHash, &res.Token.ClientID, &res.Token.UserID, &res.Token.GrantID, &res.Token.Scope, &res.Token.ExpiresAt, &res.Token.CreatedAt,
 		&res.User.ID, &res.User.Username, &res.User.Email, &res.User.DisplayName, &res.User.Status,
 		&rawRoles,
 		&res.User.LastLoginAt, &res.User.CreatedAt, &res.User.UpdatedAt,

@@ -23,30 +23,82 @@ const (
 )
 
 var (
-	ErrOAuthInvalidClient = errors.New("invalid_client")
-	ErrOAuthInvalidGrant  = errors.New("invalid_grant")
-	ErrOAuthInvalidReq    = errors.New("invalid_request")
+	ErrOAuthInvalidClient            = errors.New("invalid_client")
+	ErrOAuthInvalidGrant             = errors.New("invalid_grant")
+	ErrOAuthInvalidReq               = errors.New("invalid_request")
+	ErrOAuthUnauthorizedClient       = errors.New("unauthorized_client")
+	ErrOAuthRequestNotSupported      = errors.New("request_not_supported")
+	ErrOAuthRequestURINotSupported   = errors.New("request_uri_not_supported")
+	ErrOAuthRegistrationNotSupported = errors.New("registration_not_supported")
+	ErrOAuthInvalidClientMetadata    = errors.New("invalid_client_metadata")
+	ErrOAuthInvalidRedirectURI       = errors.New("invalid_redirect_uri")
 )
+
+// OAuthErrorCode maps a service error to its RFC 6749 / OIDC Core error code.
+// Unknown (internal) errors map to "server_error" and their message MUST NOT be exposed to clients.
+func OAuthErrorCode(err error) string {
+	for _, e := range []error{
+		ErrOAuthInvalidClient, ErrOAuthInvalidGrant, ErrOAuthInvalidReq, ErrOAuthUnauthorizedClient,
+		ErrOAuthInvalidScope, ErrOAuthUnsupportedRespType, ErrOAuthRequestNotSupported,
+		ErrOAuthRequestURINotSupported, ErrOAuthRegistrationNotSupported,
+		ErrOAuthInvalidClientMetadata, ErrOAuthInvalidRedirectURI,
+	} {
+		if errors.Is(err, e) {
+			return e.Error()
+		}
+	}
+	return "server_error"
+}
+
+// ClientCredentials carries the client authentication presented at the token / revocation endpoint.
+type ClientCredentials struct {
+	ClientID     string
+	ClientSecret string
+	// Method is the authentication method actually used by the request:
+	// client_secret_basic, client_secret_post or none.
+	Method string
+}
 
 type OAuthRegisterInput struct {
 	ClientName              string
 	RedirectURIs            []string
 	TokenEndpointAuthMethod string
+	GrantTypes              []string
+	ResponseTypes           []string
 }
 
 // RegisterOAuthClient implements RFC 7591 Dynamic Client Registration for MCP OAuth 2.1 clients.
+// Dynamically registered clients are always public clients (token_endpoint_auth_method=none) protected by PKCE.
 func (s *Service) RegisterOAuthClient(ctx context.Context, in OAuthRegisterInput) (*model.OAuthClient, error) {
 	if len(in.RedirectURIs) == 0 || len(in.RedirectURIs) > 10 {
-		return nil, fmt.Errorf("%w: redirect_uris must contain 1 to 10 URIs", ErrOAuthInvalidReq)
+		return nil, fmt.Errorf("%w: redirect_uris must contain 1 to 10 URIs", ErrOAuthInvalidRedirectURI)
 	}
 
 	cleaned := make([]string, 0, len(in.RedirectURIs))
 	for _, raw := range in.RedirectURIs {
 		raw = strings.TrimSpace(raw)
 		if !isAllowedOAuthRedirectURI(raw) {
-			return nil, fmt.Errorf("%w: unsupported redirect_uri %q", ErrOAuthInvalidReq, raw)
+			return nil, fmt.Errorf("%w: unsupported redirect_uri %q", ErrOAuthInvalidRedirectURI, raw)
 		}
 		cleaned = append(cleaned, raw)
+	}
+
+	for _, g := range in.GrantTypes {
+		if g != "authorization_code" && g != "refresh_token" {
+			return nil, fmt.Errorf("%w: unsupported grant_type %q", ErrOAuthInvalidClientMetadata, g)
+		}
+	}
+	for _, rt := range in.ResponseTypes {
+		if rt != "code" {
+			return nil, fmt.Errorf("%w: unsupported response_type %q", ErrOAuthInvalidClientMetadata, rt)
+		}
+	}
+	switch strings.TrimSpace(in.TokenEndpointAuthMethod) {
+	case "", model.OAuthAuthMethodNone, model.OAuthAuthMethodClientSecretPost, model.OAuthAuthMethodClientSecretBasic:
+		// Confidential methods are downgraded to "none": DCR clients never receive a secret (RFC 7591 3.2.1
+		// allows the server to replace requested metadata; the effective value is echoed in the response).
+	default:
+		return nil, fmt.Errorf("%w: unsupported token_endpoint_auth_method %q", ErrOAuthInvalidClientMetadata, in.TokenEndpointAuthMethod)
 	}
 
 	name := strings.TrimSpace(in.ClientName)
@@ -55,14 +107,6 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, in OAuthRegisterInput
 	}
 	if len(name) > 200 {
 		name = name[:200]
-	}
-
-	authMethod := strings.TrimSpace(in.TokenEndpointAuthMethod)
-	if authMethod == "" {
-		authMethod = model.OAuthAuthMethodNone
-	}
-	if authMethod != model.OAuthAuthMethodNone && authMethod != model.OAuthAuthMethodClientSecretPost {
-		authMethod = model.OAuthAuthMethodNone
 	}
 
 	clientID, err := security.GeneratePrefixedToken("vcli_", 16)
@@ -77,7 +121,7 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, in OAuthRegisterInput
 		RedirectURIs:            cleaned,
 		AllowedScopes:           []string{"auditor", "operator", "admin"},
 		GrantTypes:              []string{"authorization_code", "refresh_token"},
-		TokenEndpointAuthMethod: authMethod,
+		TokenEndpointAuthMethod: model.OAuthAuthMethodNone,
 		RequirePKCE:             true,
 		SkipConsent:             false,
 		Enabled:                 true,
@@ -129,6 +173,11 @@ type OAuthAuthorizeParams struct {
 	Prompt              string
 	MaxAge              string
 	Resource            string
+	IDTokenHint         string
+	LoginHint           string
+	Request             string
+	RequestURI          string
+	Registration        string
 }
 
 type OAuthConsentAppSummary struct {
@@ -190,6 +239,17 @@ func (s *Service) ValidateOAuthAuthorizeParams(ctx context.Context, p OAuthAutho
 		return nil, err
 	}
 
+	// OIDC Core 6.1 / 6.2 / 7.2.1: Request Objects and self-issued registration are not supported.
+	if strings.TrimSpace(p.Request) != "" {
+		return client, fmt.Errorf("%w: the request parameter is not supported", ErrOAuthRequestNotSupported)
+	}
+	if strings.TrimSpace(p.RequestURI) != "" {
+		return client, fmt.Errorf("%w: the request_uri parameter is not supported", ErrOAuthRequestURINotSupported)
+	}
+	if strings.TrimSpace(p.Registration) != "" {
+		return client, fmt.Errorf("%w: the registration parameter is not supported", ErrOAuthRegistrationNotSupported)
+	}
+
 	if p.ResponseType != "code" {
 		return client, fmt.Errorf("%w: response_type must be code", ErrOAuthUnsupportedRespType)
 	}
@@ -199,13 +259,21 @@ func (s *Service) ValidateOAuthAuthorizeParams(ctx context.Context, p OAuthAutho
 	if pkceRequired && codeChallenge == "" {
 		return client, fmt.Errorf("%w: PKCE code_challenge is required", ErrOAuthInvalidReq)
 	}
-	if codeChallenge != "" && p.CodeChallengeMethod != "" && p.CodeChallengeMethod != "S256" {
-		return client, fmt.Errorf("%w: only code_challenge_method=S256 is supported", ErrOAuthInvalidReq)
+	if codeChallenge != "" {
+		// RFC 7636 4.3: an absent method means "plain", which is not supported. Require explicit S256.
+		if p.CodeChallengeMethod != "S256" {
+			return client, fmt.Errorf("%w: code_challenge_method must be S256", ErrOAuthInvalidReq)
+		}
+		if len(codeChallenge) != 43 || !security.IsValidPKCEValue(codeChallenge) {
+			return client, fmt.Errorf("%w: malformed code_challenge", ErrOAuthInvalidReq)
+		}
+	} else if p.CodeChallengeMethod != "" {
+		return client, fmt.Errorf("%w: code_challenge_method requires code_challenge", ErrOAuthInvalidReq)
 	}
 
 	if client.ClientType == model.OAuthClientTypeOIDC {
 		if !hasGrantType(client, "authorization_code") {
-			return client, fmt.Errorf("%w: authorization_code grant is not enabled for this client", ErrOAuthInvalidReq)
+			return client, fmt.Errorf("%w: authorization_code grant is not enabled for this client", ErrOAuthUnauthorizedClient)
 		}
 		if _, err := resolveGrantedOIDCScopes(p.Scope, client.AllowedScopes); err != nil {
 			return client, err
@@ -215,6 +283,11 @@ func (s *Service) ValidateOAuthAuthorizeParams(ctx context.Context, p OAuthAutho
 		}
 		if err := validatePromptParam(p.Prompt); err != nil {
 			return client, err
+		}
+		if hint := strings.TrimSpace(p.IDTokenHint); hint != "" {
+			if _, err := s.VerifyIDTokenHint(ctx, hint); err != nil {
+				return client, fmt.Errorf("%w: invalid id_token_hint", ErrOAuthInvalidReq)
+			}
 		}
 	}
 
@@ -428,6 +501,7 @@ func (s *Service) ApproveOAuthAuthorization(ctx context.Context, user *model.Use
 	return BuildOAuthCallbackURL(p.RedirectURI, map[string]string{
 		"code":  rawCode,
 		"state": p.State,
+		"iss":   s.cfg.PublicURL, // RFC 9207 authorization server issuer identification
 	})
 }
 
@@ -435,7 +509,7 @@ func (s *Service) BuildOAuthDenyRedirect(ctx context.Context, p OAuthAuthorizePa
 	if _, err := s.ValidateOAuthClientAndRedirect(ctx, p.ClientID, p.RedirectURI); err != nil {
 		return "", err
 	}
-	return BuildOAuthErrorRedirect(p.RedirectURI, "access_denied", "User denied authorization", p.State)
+	return BuildOAuthErrorRedirect(p.RedirectURI, s.cfg.PublicURL, "access_denied", "User denied authorization", p.State)
 }
 
 func BuildOAuthCallbackURL(redirectURI string, params map[string]string) (string, error) {
@@ -453,11 +527,14 @@ func BuildOAuthCallbackURL(redirectURI string, params map[string]string) (string
 	return cbURL.String(), nil
 }
 
-func BuildOAuthErrorRedirect(redirectURI, errCode, errDesc, state string) (string, error) {
+// BuildOAuthErrorRedirect builds an authorization error response redirect (RFC 6749 4.1.2.1)
+// including the RFC 9207 `iss` parameter.
+func BuildOAuthErrorRedirect(redirectURI, issuer, errCode, errDesc, state string) (string, error) {
 	return BuildOAuthCallbackURL(redirectURI, map[string]string{
 		"error":             errCode,
 		"error_description": errDesc,
 		"state":             state,
+		"iss":               issuer,
 	})
 }
 
@@ -470,8 +547,12 @@ type OAuthTokenResponse struct {
 	Scope        string `json:"scope,omitempty"`
 }
 
-func (s *Service) authenticateOAuthClient(ctx context.Context, clientID, clientSecret string) (*model.OAuthClient, error) {
-	clientID = strings.TrimSpace(clientID)
+// authenticateOAuthClient authenticates a client at the token / revocation endpoint.
+// Confidential OIDC clients must present their client_secret using either client_secret_basic or
+// client_secret_post (RFC 6749 Section 2.3.1); combining multiple methods in one request is rejected
+// earlier during credential extraction.
+func (s *Service) authenticateOAuthClient(ctx context.Context, creds ClientCredentials) (*model.OAuthClient, error) {
+	clientID := strings.TrimSpace(creds.ClientID)
 	if clientID == "" {
 		return nil, fmt.Errorf("%w: missing client_id", ErrOAuthInvalidClient)
 	}
@@ -486,45 +567,78 @@ func (s *Service) authenticateOAuthClient(ctx context.Context, clientID, clientS
 		return nil, fmt.Errorf("%w: client is disabled", ErrOAuthInvalidClient)
 	}
 	if client.ClientType == model.OAuthClientTypeOIDC && client.IsConfidential() {
-		if clientSecret == "" {
+		if creds.ClientSecret == "" {
 			return nil, fmt.Errorf("%w: missing client_secret", ErrOAuthInvalidClient)
 		}
-		if !security.ConstantTimeEqualHash(security.HashToken(clientSecret), client.ClientSecretHash) {
+		if creds.Method != "" &&
+			creds.Method != model.OAuthAuthMethodClientSecretBasic &&
+			creds.Method != model.OAuthAuthMethodClientSecretPost {
+			return nil, fmt.Errorf("%w: unsupported client authentication method", ErrOAuthInvalidClient)
+		}
+		if !security.ConstantTimeEqualHash(security.HashToken(creds.ClientSecret), client.ClientSecretHash) {
 			return nil, fmt.Errorf("%w: invalid client_secret", ErrOAuthInvalidClient)
 		}
 	}
 	return client, nil
 }
 
-func (s *Service) ExchangeOAuthAuthorizationCode(ctx context.Context, clientID, clientSecret, rawCode, redirectURI, codeVerifier, ip, ua string) (*OAuthTokenResponse, error) {
-	if strings.TrimSpace(rawCode) == "" {
+// revokeGrant revokes the whole token family of an authorization grant (best effort, logged on failure).
+func (s *Service) revokeGrant(ctx context.Context, grantID uuid.UUID, reason string, userID uuid.UUID, clientID, ip, ua string) {
+	if err := s.repo.RevokeOAuthGrant(ctx, grantID); err != nil {
+		s.logger.Error("revoke oauth grant failed", "grant_id", grantID, "reason", reason, "err", err)
+	}
+	s.recordAudit(ctx, &userID, "", "oauth.grant_revoked", "oauth_client", clientID, ip, ua, map[string]any{
+		"grant_id": grantID.String(),
+		"reason":   reason,
+	})
+}
+
+func (s *Service) ExchangeOAuthAuthorizationCode(ctx context.Context, creds ClientCredentials, rawCode, redirectURI, codeVerifier, ip, ua string) (*OAuthTokenResponse, error) {
+	rawCode = strings.TrimSpace(rawCode)
+	if rawCode == "" {
 		return nil, fmt.Errorf("%w: missing code", ErrOAuthInvalidReq)
 	}
+	codeHash := security.HashToken(rawCode)
 
 	var authedClient *model.OAuthClient
-	if strings.TrimSpace(clientID) != "" {
+	if strings.TrimSpace(creds.ClientID) != "" {
 		var err error
-		authedClient, err = s.authenticateOAuthClient(ctx, clientID, clientSecret)
+		authedClient, err = s.authenticateOAuthClient(ctx, creds)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	codeRec, err := s.repo.ConsumeOAuthCode(ctx, security.HashToken(strings.TrimSpace(rawCode)))
+	// Look the code up WITHOUT consuming it, so an unauthenticated party cannot burn a victim's code.
+	codeRec, err := s.repo.GetOAuthCodeByHash(ctx, codeHash)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
+			if authedClient == nil {
+				return nil, fmt.Errorf("%w: missing client_id", ErrOAuthInvalidClient)
+			}
 			return nil, fmt.Errorf("%w: authorization code invalid, expired, or already used", ErrOAuthInvalidGrant)
 		}
 		return nil, err
 	}
 
 	if authedClient == nil {
-		authedClient, err = s.authenticateOAuthClient(ctx, codeRec.ClientID, clientSecret)
+		creds.ClientID = codeRec.ClientID
+		authedClient, err = s.authenticateOAuthClient(ctx, creds)
 		if err != nil {
 			return nil, err
 		}
-	} else if codeRec.ClientID != authedClient.ClientID {
-		return nil, fmt.Errorf("%w: client_id mismatch", ErrOAuthInvalidGrant)
+	}
+	if codeRec.ClientID != authedClient.ClientID {
+		return nil, fmt.Errorf("%w: authorization code was not issued to this client", ErrOAuthInvalidGrant)
+	}
+
+	// RFC 6749 4.1.2: a reused code SHOULD revoke all tokens previously issued from it.
+	if codeRec.UsedAt != nil {
+		s.revokeGrant(ctx, codeRec.ID, "authorization_code_replay", codeRec.UserID, codeRec.ClientID, ip, ua)
+		return nil, fmt.Errorf("%w: authorization code invalid, expired, or already used", ErrOAuthInvalidGrant)
+	}
+	if time.Now().After(codeRec.ExpiresAt) {
+		return nil, fmt.Errorf("%w: authorization code invalid, expired, or already used", ErrOAuthInvalidGrant)
 	}
 
 	if authedClient.ClientType == model.OAuthClientTypeOIDC {
@@ -535,63 +649,133 @@ func (s *Service) ExchangeOAuthAuthorizationCode(ctx context.Context, clientID, 
 		return nil, fmt.Errorf("%w: redirect_uri mismatch", ErrOAuthInvalidGrant)
 	}
 
-	// Verify PKCE whenever a code_challenge was recorded (always true for MCP, public OIDC, and require_pkce clients).
+	codeVerifier = strings.TrimSpace(codeVerifier)
 	if codeRec.CodeChallenge != "" {
-		if strings.TrimSpace(codeVerifier) == "" {
+		if codeVerifier == "" {
 			return nil, fmt.Errorf("%w: missing code_verifier", ErrOAuthInvalidReq)
 		}
-		if !security.VerifyPKCES256(codeVerifier, codeRec.CodeChallenge) {
+		if !security.IsValidPKCEValue(codeVerifier) || !security.VerifyPKCES256(codeVerifier, codeRec.CodeChallenge) {
 			return nil, fmt.Errorf("%w: PKCE verification failed", ErrOAuthInvalidGrant)
 		}
+	} else if codeVerifier != "" {
+		// RFC 9700 2.1.1: reject code_verifier for codes issued without a code_challenge (PKCE downgrade).
+		return nil, fmt.Errorf("%w: code_verifier supplied but authorization request had no code_challenge", ErrOAuthInvalidGrant)
 	}
 
-	if authedClient.ClientType == model.OAuthClientTypeOIDC {
-		return s.mintOIDCTokenSet(ctx, authedClient, codeRec.UserID, codeRec.Scope, codeRec.Nonce, codeRec.AuthTime, ip, ua)
+	if _, err := s.repo.ConsumeOAuthCode(ctx, codeHash); err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			// Lost a race against a concurrent redemption: treat as replay.
+			s.revokeGrant(ctx, codeRec.ID, "authorization_code_replay", codeRec.UserID, codeRec.ClientID, ip, ua)
+			return nil, fmt.Errorf("%w: authorization code invalid, expired, or already used", ErrOAuthInvalidGrant)
+		}
+		return nil, err
 	}
-	return s.mintOAuthTokenPair(ctx, codeRec.ClientID, codeRec.UserID, codeRec.MaxRole, ip, ua)
+
+	grantID := codeRec.ID
+	if authedClient.ClientType == model.OAuthClientTypeOIDC {
+		return s.mintOIDCTokenSet(ctx, authedClient, codeRec.UserID, codeRec.Scope, codeRec.Scope, codeRec.Nonce, codeRec.AuthTime, grantID, ip, ua)
+	}
+	return s.mintOAuthTokenPair(ctx, codeRec.ClientID, codeRec.UserID, codeRec.MaxRole, grantID, ip, ua)
 }
 
-func (s *Service) RefreshOAuthToken(ctx context.Context, clientID, clientSecret, rawRefreshToken, ip, ua string) (*OAuthTokenResponse, error) {
-	if strings.TrimSpace(rawRefreshToken) == "" {
+// narrowScope validates an optional refresh-time `scope` parameter (RFC 6749 Section 6): it MUST NOT include
+// any scope not originally granted. Returns the effective access token scope.
+func narrowScope(original, requested string) (string, error) {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return original, nil
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for _, sc := range strings.Fields(requested) {
+		if !hasScope(original, sc) {
+			return "", fmt.Errorf("%w: scope %q exceeds the originally granted scope", ErrOAuthInvalidScope, sc)
+		}
+		if _, dup := seen[sc]; !dup {
+			seen[sc] = struct{}{}
+			out = append(out, sc)
+		}
+	}
+	return strings.Join(out, " "), nil
+}
+
+func (s *Service) RefreshOAuthToken(ctx context.Context, creds ClientCredentials, rawRefreshToken, requestedScope, ip, ua string) (*OAuthTokenResponse, error) {
+	rawRefreshToken = strings.TrimSpace(rawRefreshToken)
+	if rawRefreshToken == "" {
 		return nil, fmt.Errorf("%w: missing refresh_token", ErrOAuthInvalidReq)
 	}
+	tokenHash := security.HashToken(rawRefreshToken)
 
 	var authedClient *model.OAuthClient
-	if strings.TrimSpace(clientID) != "" {
+	if strings.TrimSpace(creds.ClientID) != "" {
 		var err error
-		authedClient, err = s.authenticateOAuthClient(ctx, clientID, clientSecret)
+		authedClient, err = s.authenticateOAuthClient(ctx, creds)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	rtRec, err := s.repo.ConsumeOAuthRefreshToken(ctx, security.HashToken(strings.TrimSpace(rawRefreshToken)))
+	rtRec, err := s.repo.GetOAuthRefreshTokenByHash(ctx, tokenHash)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
+			if authedClient == nil {
+				return nil, fmt.Errorf("%w: missing client_id", ErrOAuthInvalidClient)
+			}
 			return nil, fmt.Errorf("%w: refresh token invalid, expired, or revoked", ErrOAuthInvalidGrant)
 		}
 		return nil, err
 	}
 
 	if authedClient == nil {
-		authedClient, err = s.authenticateOAuthClient(ctx, rtRec.ClientID, clientSecret)
+		creds.ClientID = rtRec.ClientID
+		authedClient, err = s.authenticateOAuthClient(ctx, creds)
 		if err != nil {
 			return nil, err
 		}
-	} else if rtRec.ClientID != authedClient.ClientID {
-		return nil, fmt.Errorf("%w: client_id mismatch", ErrOAuthInvalidGrant)
+	}
+	if rtRec.ClientID != authedClient.ClientID {
+		return nil, fmt.Errorf("%w: refresh token was not issued to this client", ErrOAuthInvalidGrant)
+	}
+
+	grantID := rtRec.ID
+	if rtRec.GrantID != nil {
+		grantID = *rtRec.GrantID
+	}
+
+	// RFC 9700 4.14.2: reuse of a rotated (revoked) refresh token indicates theft; revoke the whole family.
+	if rtRec.RevokedAt != nil {
+		s.revokeGrant(ctx, grantID, "refresh_token_reuse", rtRec.UserID, rtRec.ClientID, ip, ua)
+		return nil, fmt.Errorf("%w: refresh token invalid, expired, or revoked", ErrOAuthInvalidGrant)
+	}
+	if time.Now().After(rtRec.ExpiresAt) {
+		return nil, fmt.Errorf("%w: refresh token invalid, expired, or revoked", ErrOAuthInvalidGrant)
+	}
+
+	accessScope := rtRec.Scope
+	if authedClient.ClientType == model.OAuthClientTypeOIDC {
+		if !hasGrantType(authedClient, "refresh_token") {
+			return nil, fmt.Errorf("%w: refresh_token grant is not enabled for this client", ErrOAuthUnauthorizedClient)
+		}
+		if accessScope, err = narrowScope(rtRec.Scope, requestedScope); err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := s.repo.ConsumeOAuthRefreshToken(ctx, tokenHash); err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			s.revokeGrant(ctx, grantID, "refresh_token_reuse", rtRec.UserID, rtRec.ClientID, ip, ua)
+			return nil, fmt.Errorf("%w: refresh token invalid, expired, or revoked", ErrOAuthInvalidGrant)
+		}
+		return nil, err
 	}
 
 	if authedClient.ClientType == model.OAuthClientTypeOIDC {
-		if !hasGrantType(authedClient, "refresh_token") {
-			return nil, fmt.Errorf("%w: refresh_token grant is not enabled for this client", ErrOAuthInvalidGrant)
-		}
-		return s.mintOIDCTokenSet(ctx, authedClient, rtRec.UserID, rtRec.Scope, "", rtRec.AuthTime, ip, ua)
+		return s.mintOIDCTokenSet(ctx, authedClient, rtRec.UserID, accessScope, rtRec.Scope, "", rtRec.AuthTime, grantID, ip, ua)
 	}
-	return s.mintOAuthTokenPair(ctx, rtRec.ClientID, rtRec.UserID, rtRec.MaxRole, ip, ua)
+	return s.mintOAuthTokenPair(ctx, rtRec.ClientID, rtRec.UserID, rtRec.MaxRole, grantID, ip, ua)
 }
 
-func (s *Service) mintOAuthTokenPair(ctx context.Context, clientID string, userID uuid.UUID, maxRole, ip, ua string) (*OAuthTokenResponse, error) {
+func (s *Service) mintOAuthTokenPair(ctx context.Context, clientID string, userID uuid.UUID, maxRole string, grantID uuid.UUID, ip, ua string) (*OAuthTokenResponse, error) {
 	user, err := s.repo.GetUserByID(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: user not found", ErrOAuthInvalidGrant)
@@ -634,6 +818,7 @@ func (s *Service) mintOAuthTokenPair(ctx context.Context, clientID string, userI
 		IPAddress:   ip,
 		UserAgent:   ua,
 		ExpiresAt:   time.Now().Add(oauthAccessTokenTTL),
+		GrantID:     &grantID,
 	}
 	if err := s.repo.CreateMCPToken(ctx, accessRec); err != nil {
 		return nil, err
@@ -647,6 +832,7 @@ func (s *Service) mintOAuthTokenPair(ctx context.Context, clientID string, userI
 		TokenHash: security.HashToken(rawRefresh),
 		ClientID:  clientID,
 		UserID:    user.ID,
+		GrantID:   &grantID,
 		MaxRole:   effectiveRole,
 		Scope:     effectiveRole,
 		ExpiresAt: time.Now().Add(oauthRefreshTokenTTL),

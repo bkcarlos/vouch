@@ -27,8 +27,9 @@ const (
 )
 
 var (
-	ErrOIDCInvalidToken = errors.New("invalid_token")
-	ErrOAuthInvalidScope = errors.New("invalid_scope")
+	ErrOIDCInvalidToken         = errors.New("invalid_token")
+	ErrOIDCInsufficientScope    = errors.New("insufficient_scope")
+	ErrOAuthInvalidScope        = errors.New("invalid_scope")
 	ErrOAuthUnsupportedRespType = errors.New("unsupported_response_type")
 )
 
@@ -84,20 +85,24 @@ type OIDCSigningKeySummary struct {
 	KID       string    `json:"kid"`
 	Algorithm string    `json:"algorithm"`
 	Source    string    `json:"source"`
+	Primary   bool      `json:"primary"`
+	Encrypted bool      `json:"encrypted"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
 type OIDCProviderInfo struct {
-	Issuer                   string                  `json:"issuer"`
-	DiscoveryURL             string                  `json:"discovery_url"`
-	AuthorizationEndpoint    string                  `json:"authorization_endpoint"`
-	TokenEndpoint            string                  `json:"token_endpoint"`
-	UserInfoEndpoint         string                  `json:"userinfo_endpoint"`
-	JWKSURI                  string                  `json:"jwks_uri"`
-	RevocationEndpoint       string                  `json:"revocation_endpoint"`
-	EndSessionEndpoint       string                  `json:"end_session_endpoint"`
-	ScopesSupported          []string                `json:"scopes_supported"`
-	SigningKeys              []OIDCSigningKeySummary `json:"signing_keys"`
+	Issuer                string                  `json:"issuer"`
+	DiscoveryURL          string                  `json:"discovery_url"`
+	AuthorizationEndpoint string                  `json:"authorization_endpoint"`
+	TokenEndpoint         string                  `json:"token_endpoint"`
+	UserInfoEndpoint      string                  `json:"userinfo_endpoint"`
+	JWKSURI               string                  `json:"jwks_uri"`
+	RevocationEndpoint    string                  `json:"revocation_endpoint"`
+	EndSessionEndpoint    string                  `json:"end_session_endpoint"`
+	ScopesSupported       []string                `json:"scopes_supported"`
+	SigningKeys           []OIDCSigningKeySummary `json:"signing_keys"`
+	// KeyRotationSupported is false when the signing key is pinned via VOUCH_OIDC_SIGNING_KEY_PEM/FILE.
+	KeyRotationSupported bool `json:"key_rotation_supported"`
 }
 
 // EnsureOIDCSigningKey ensures at least one active RSA signing keypair is loaded and persisted.
@@ -160,6 +165,7 @@ func (s *Service) loadOIDCKeys(ctx context.Context, forceReload bool) (
 			KID:       kp.KID,
 			Algorithm: kp.Algorithm,
 			Source:    "config",
+			Primary:   true,
 			CreatedAt: time.Now(),
 		})
 		seenKID[kp.KID] = struct{}{}
@@ -173,16 +179,9 @@ func (s *Service) loadOIDCKeys(ctx context.Context, forceReload bool) (
 		}
 		// Auto-generate and persist an RSA-2048 keypair on first startup if no key exists yet.
 		if len(dbKeys) == 0 && primary == nil {
-			generated, err := security.GenerateRSASigningKey()
+			rec, err := s.newSigningKeyRecord()
 			if err != nil {
 				return nil, nil, nil, nil, err
-			}
-			rec := &model.OIDCSigningKey{
-				KID:           generated.KID,
-				Algorithm:     generated.Algorithm,
-				PrivateKeyPEM: generated.PrivateKeyPEM,
-				PublicKeyPEM:  generated.PublicKeyPEM,
-				IsActive:      true,
 			}
 			if createErr := s.repo.CreateOIDCSigningKey(ctx, rec); createErr != nil {
 				// Another replica may have inserted concurrently; reload once.
@@ -200,14 +199,35 @@ func (s *Service) loadOIDCKeys(ctx context.Context, forceReload bool) (
 			if _, exists := seenKID[rec.KID]; exists {
 				continue
 			}
-			kp, err := security.ParseRSAPrivateKeyPEM(rec.PrivateKeyPEM)
+			plainPEM, err := security.OpenPrivateKeyPEM(rec.PrivateKeyPEM, s.keyEncryptionKey())
+			if err != nil {
+				s.logger.Error("skip undecryptable OIDC signing key in database", "kid", rec.KID, "err", err)
+				continue
+			}
+			kp, err := security.ParseRSAPrivateKeyPEM(plainPEM)
 			if err != nil {
 				s.logger.Error("skip invalid OIDC signing key in database", "kid", rec.KID, "err", err)
 				continue
 			}
+			encrypted := security.IsEncryptedPEM(rec.PrivateKeyPEM)
+			// Opportunistically seal legacy plaintext keys once a KEK is configured.
+			if !encrypted {
+				if kek := s.keyEncryptionKey(); len(kek) > 0 {
+					if sealed, sealErr := security.SealPrivateKeyPEM(plainPEM, kek); sealErr == nil {
+						if upErr := s.repo.UpdateOIDCSigningKeyPrivatePEM(ctx, rec.KID, sealed); upErr == nil {
+							encrypted = true
+							s.logger.Info("encrypted OIDC signing key at rest", "kid", rec.KID)
+						} else {
+							s.logger.Error("failed to persist encrypted OIDC signing key", "kid", rec.KID, "err", upErr)
+						}
+					}
+				}
+			}
 			kp.KID = rec.KID
+			isPrimary := false
 			if primary == nil {
 				primary = kp
+				isPrimary = true
 			}
 			pubMap[kp.KID] = kp.PublicKey
 			jwks = append(jwks, security.PublicJWK(kp.KID, kp.PublicKey))
@@ -215,6 +235,8 @@ func (s *Service) loadOIDCKeys(ctx context.Context, forceReload bool) (
 				KID:       kp.KID,
 				Algorithm: rec.Algorithm,
 				Source:    "database",
+				Primary:   isPrimary,
+				Encrypted: encrypted,
 				CreatedAt: rec.CreatedAt,
 			})
 			seenKID[kp.KID] = struct{}{}
@@ -231,6 +253,78 @@ func (s *Service) loadOIDCKeys(ctx context.Context, forceReload bool) (
 	s.oidcKeyMeta = meta
 	s.oidcKeysLoadedAt = time.Now()
 	return primary, pubMap, jwks, meta, nil
+}
+
+func (s *Service) keyEncryptionKey() []byte {
+	if s.cfg == nil {
+		return nil
+	}
+	return security.DeriveKeyEncryptionKey(s.cfg.OIDCKeyEncryptionKey)
+}
+
+func (s *Service) hasConfiguredSigningKey() bool {
+	return s.cfg != nil && (s.cfg.OIDCSigningKeyPEM != "" || s.cfg.OIDCSigningKeyFile != "")
+}
+
+// newSigningKeyRecord generates a fresh RSA-2048 keypair, sealing the private key when a KEK is configured.
+func (s *Service) newSigningKeyRecord() (*model.OIDCSigningKey, error) {
+	generated, err := security.GenerateRSASigningKey()
+	if err != nil {
+		return nil, err
+	}
+	privPEM, err := security.SealPrivateKeyPEM(generated.PrivateKeyPEM, s.keyEncryptionKey())
+	if err != nil {
+		return nil, fmt.Errorf("encrypt OIDC signing key: %w", err)
+	}
+	return &model.OIDCSigningKey{
+		KID:           generated.KID,
+		Algorithm:     generated.Algorithm,
+		PrivateKeyPEM: privPEM,
+		PublicKeyPEM:  generated.PublicKeyPEM,
+		IsActive:      true,
+	}, nil
+}
+
+// RotateOIDCSigningKey generates a new primary signing key. Previous keys stay published in the JWKS
+// so that already-issued tokens remain verifiable until they are explicitly retired.
+func (s *Service) RotateOIDCSigningKey(ctx context.Context, actor *model.User, ip, ua string) (*OIDCProviderInfo, error) {
+	if s.hasConfiguredSigningKey() {
+		return nil, validationErr("签名密钥由 VOUCH_OIDC_SIGNING_KEY_PEM / VOUCH_OIDC_SIGNING_KEY_FILE 固定配置，请通过替换配置轮换")
+	}
+	rec, err := s.newSigningKeyRecord()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.repo.CreateOIDCSigningKey(ctx, rec); err != nil {
+		return nil, err
+	}
+	if _, _, _, _, err := s.loadOIDCKeys(ctx, true); err != nil {
+		return nil, err
+	}
+	actorID, actorName := actorInfo(actor)
+	s.recordAudit(ctx, actorID, actorName, "oidc.key_rotate", "oidc_signing_key", rec.KID, ip, ua, nil)
+	return s.GetOIDCProviderInfo(ctx)
+}
+
+// RetireOIDCSigningKey removes a non-primary signing key from the JWKS.
+func (s *Service) RetireOIDCSigningKey(ctx context.Context, actor *model.User, kid, ip, ua string) (*OIDCProviderInfo, error) {
+	kid = strings.TrimSpace(kid)
+	primary, _, _, _, err := s.loadOIDCKeys(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	if primary != nil && primary.KID == kid {
+		return nil, validationErr("不能停用当前主签名密钥，请先轮换生成新密钥")
+	}
+	if err := s.repo.RetireOIDCSigningKey(ctx, kid); err != nil {
+		return nil, err
+	}
+	if _, _, _, _, err := s.loadOIDCKeys(ctx, true); err != nil {
+		return nil, err
+	}
+	actorID, actorName := actorInfo(actor)
+	s.recordAudit(ctx, actorID, actorName, "oidc.key_retire", "oidc_signing_key", kid, ip, ua, nil)
+	return s.GetOIDCProviderInfo(ctx)
 }
 
 // GetJWKS returns the active public JWK set for /.well-known/jwks.json.
@@ -260,6 +354,7 @@ func (s *Service) GetOIDCProviderInfo(ctx context.Context) (*OIDCProviderInfo, e
 		EndSessionEndpoint:    pub + "/oauth/logout",
 		ScopesSupported:       append([]string(nil), standardOIDCScopes...),
 		SigningKeys:           meta,
+		KeyRotationSupported:  !s.hasConfiguredSigningKey() && s.repo != nil,
 	}, nil
 }
 
@@ -375,7 +470,9 @@ func hasGrantType(client *model.OAuthClient, grantType string) bool {
 	return false
 }
 
-func buildOIDCUserClaims(user *model.User, scopeStr string, app *model.App, appRole string) map[string]any {
+// buildOIDCUserClaims builds the standard + Vouch-specific user claims released for the granted scopes.
+// emailVerified reflects whether the operator vouches for the email address (Vouch has no verification flow).
+func buildOIDCUserClaims(user *model.User, scopeStr string, app *model.App, appRole string, emailVerified bool) map[string]any {
 	claims := map[string]any{
 		"sub": user.ID.String(),
 	}
@@ -390,7 +487,7 @@ func buildOIDCUserClaims(user *model.User, scopeStr string, app *model.App, appR
 	}
 	if hasScope(scopeStr, "email") && strings.TrimSpace(user.Email) != "" {
 		claims["email"] = user.Email
-		claims["email_verified"] = true
+		claims["email_verified"] = emailVerified
 	}
 
 	includeRoles := hasScope(scopeStr, "roles") || hasScope(scopeStr, "groups")
@@ -415,8 +512,9 @@ func (s *Service) mintOIDCTokenSet(
 	ctx context.Context,
 	client *model.OAuthClient,
 	userID uuid.UUID,
-	scopeStr, nonce string,
+	scopeStr, refreshScope, nonce string,
 	authTime time.Time,
+	grantID uuid.UUID,
 	ip, ua string,
 ) (*OAuthTokenResponse, error) {
 	user, err := s.repo.GetUserByID(ctx, userID)
@@ -488,7 +586,8 @@ func (s *Service) mintOIDCTokenSet(
 		}
 	}
 
-	rawAccessToken, err := security.SignJWT(kp, accessClaims)
+	// RFC 9068: typ "at+jwt" prevents access tokens from being mistaken for ID Tokens.
+	rawAccessToken, err := security.SignJWTWithType(kp, security.JWTTypeAccessToken, accessClaims)
 	if err != nil {
 		return nil, fmt.Errorf("sign OIDC access token: %w", err)
 	}
@@ -497,6 +596,7 @@ func (s *Service) mintOIDCTokenSet(
 		TokenHash: security.HashToken(rawAccessToken),
 		ClientID:  client.ClientID,
 		UserID:    user.ID,
+		GrantID:   &grantID,
 		Scope:     scopeStr,
 		ExpiresAt: now.Add(accessTTL),
 	}
@@ -507,12 +607,14 @@ func (s *Service) mintOIDCTokenSet(
 	// Build RS256-signed OIDC ID Token when `openid` scope is present.
 	var idToken string
 	if hasScope(scopeStr, "openid") {
-		idClaims := buildOIDCUserClaims(user, scopeStr, app, appRole)
+		idClaims := buildOIDCUserClaims(user, scopeStr, app, appRole, s.emailVerified())
 		idClaims["iss"] = s.cfg.PublicURL
 		idClaims["aud"] = client.ClientID
 		idClaims["iat"] = now.Unix()
 		idClaims["exp"] = now.Add(idTTL).Unix()
 		idClaims["auth_time"] = authTime.Unix()
+		idClaims["acr"] = "1"
+		idClaims["amr"] = []string{"pwd"}
 		idClaims["at_hash"] = security.ComputeAtHash(rawAccessToken)
 		if nonce != "" {
 			idClaims["nonce"] = nonce
@@ -525,7 +627,11 @@ func (s *Service) mintOIDCTokenSet(
 
 	// Issue rotating refresh_token when offline_access scope is granted and client supports refresh_token.
 	var rawRefresh string
-	if hasScope(scopeStr, "offline_access") && hasGrantType(client, "refresh_token") {
+	// The rotated refresh token keeps the originally granted scope (RFC 6749 Section 6).
+	if refreshScope == "" {
+		refreshScope = scopeStr
+	}
+	if hasScope(refreshScope, "offline_access") && hasGrantType(client, "refresh_token") {
 		rawRefresh, err = security.GeneratePrefixedToken("vrt_", 24)
 		if err != nil {
 			return nil, err
@@ -534,8 +640,9 @@ func (s *Service) mintOIDCTokenSet(
 			TokenHash: security.HashToken(rawRefresh),
 			ClientID:  client.ClientID,
 			UserID:    user.ID,
+			GrantID:   &grantID,
 			MaxRole:   appRole,
-			Scope:     scopeStr,
+			Scope:     refreshScope,
 			AuthTime:  authTime,
 			ExpiresAt: now.Add(refreshTTL),
 		}
@@ -598,6 +705,10 @@ func (s *Service) GetOIDCUserInfo(ctx context.Context, rawAccessToken string) (m
 	if twu.User.Status != model.UserStatusActive {
 		return nil, ErrOIDCInvalidToken
 	}
+	// OIDC Core 5.3: the UserInfo endpoint serves access tokens obtained through an OpenID Connect request.
+	if !hasScope(twu.Token.Scope, "openid") {
+		return nil, ErrOIDCInsufficientScope
+	}
 
 	client, err := s.repo.GetOAuthClient(ctx, twu.Token.ClientID)
 	if err != nil {
@@ -618,66 +729,163 @@ func (s *Service) GetOIDCUserInfo(ctx context.Context, rawAccessToken string) (m
 		return nil, ErrOIDCInvalidToken
 	}
 
-	return buildOIDCUserClaims(&twu.User, twu.Token.Scope, app, appRole), nil
+	return buildOIDCUserClaims(&twu.User, twu.Token.Scope, app, appRole, s.emailVerified()), nil
+}
+
+func (s *Service) emailVerified() bool {
+	return s.cfg != nil && s.cfg.OIDCEmailVerified
 }
 
 // RevokeOAuthToken implements RFC 7009 token revocation for OIDC access/refresh tokens and MCP tokens.
-func (s *Service) RevokeOAuthToken(ctx context.Context, clientID, clientSecret, rawToken, tokenTypeHint string) error {
+// The client MUST authenticate (confidential clients) or identify itself via client_id (public clients).
+// Revoking a refresh token also revokes every access token issued from the same grant (RFC 7009 2.1).
+func (s *Service) RevokeOAuthToken(ctx context.Context, creds ClientCredentials, rawToken, tokenTypeHint string) error {
+	client, err := s.authenticateOAuthClient(ctx, creds)
+	if err != nil {
+		return err
+	}
 	rawToken = strings.TrimSpace(rawToken)
-	clientID = strings.TrimSpace(clientID)
+	if rawToken == "" {
+		return fmt.Errorf("%w: missing token", ErrOAuthInvalidReq)
+	}
+	clientID := client.ClientID
+	hash := security.HashToken(rawToken)
 
-	if clientID != "" {
-		if _, err := s.authenticateOAuthClient(ctx, clientID, clientSecret); err != nil {
+	revokeRefresh := func() error {
+		rt, err := s.repo.GetOAuthRefreshTokenByHash(ctx, hash)
+		if err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				return nil
+			}
 			return err
 		}
+		if rt.ClientID != clientID {
+			return nil // token belongs to another client: ignore silently (RFC 7009 2.2)
+		}
+		grantID := rt.ID
+		if rt.GrantID != nil {
+			grantID = *rt.GrantID
+		}
+		if err := s.repo.RevokeOAuthRefreshTokenByHash(ctx, hash, clientID); err != nil {
+			return err
+		}
+		return s.repo.RevokeOAuthGrant(ctx, grantID)
 	}
-	if rawToken == "" {
+	revokeAccess := func() error {
+		if err := s.repo.RevokeOIDCAccessTokenByHash(ctx, hash, clientID); err != nil {
+			return err
+		}
+		if strings.HasPrefix(rawToken, "vmcp_") && client.ClientType == model.OAuthClientTypeMCP {
+			if _, err := s.repo.RevokeMCPTokenByHash(ctx, hash); err != nil && !errors.Is(err, repository.ErrNotFound) {
+				return err
+			}
+		}
 		return nil
 	}
 
-	hash := security.HashToken(rawToken)
-	switch tokenTypeHint {
-	case "access_token":
-		_ = s.repo.RevokeOIDCAccessTokenByHash(ctx, hash, clientID)
-		if strings.HasPrefix(rawToken, "vmcp_") {
-			_, _ = s.repo.RevokeMCPTokenByHash(ctx, hash)
+	// token_type_hint is only a lookup hint; fall back to the other type when nothing matched (RFC 7009 2.1).
+	if tokenTypeHint == "refresh_token" {
+		if err := revokeRefresh(); err != nil {
+			return err
 		}
-	case "refresh_token":
-		_ = s.repo.RevokeOAuthRefreshTokenByHash(ctx, hash, clientID)
-	default:
-		_ = s.repo.RevokeOIDCAccessTokenByHash(ctx, hash, clientID)
-		_ = s.repo.RevokeOAuthRefreshTokenByHash(ctx, hash, clientID)
-		if strings.HasPrefix(rawToken, "vmcp_") {
-			_, _ = s.repo.RevokeMCPTokenByHash(ctx, hash)
-		}
+		return revokeAccess()
 	}
-	return nil
+	if err := revokeAccess(); err != nil {
+		return err
+	}
+	return revokeRefresh()
 }
 
-// ResolveOIDCLogoutRedirect validates post_logout_redirect_uri against the client identified by id_token_hint or client_id.
-// Returns an empty string if no registered post_logout_redirect_uri matches (caller falls back to /login).
-func (s *Service) ResolveOIDCLogoutRedirect(ctx context.Context, idTokenHint, clientID, postLogoutURI, state string) string {
-	postLogoutURI = strings.TrimSpace(postLogoutURI)
-	if postLogoutURI == "" {
-		return ""
+// VerifyIDTokenHint validates an id_token_hint previously issued by this OP: signature against the published
+// keys (expiry is NOT enforced), issuer, and that the JWT is an ID Token rather than an at+jwt access token.
+func (s *Service) VerifyIDTokenHint(ctx context.Context, hint string) (map[string]any, error) {
+	hint = strings.TrimSpace(hint)
+	if hint == "" {
+		return nil, ErrOIDCInvalidToken
 	}
-	targetClientID := strings.TrimSpace(clientID)
-	if idTokenHint = strings.TrimSpace(idTokenHint); idTokenHint != "" {
-		if _, pubKeys, _, _, err := s.loadOIDCKeys(ctx, false); err == nil {
-			if claims, err := security.VerifyJWT(idTokenHint, pubKeys, true); err == nil {
-				if aud, ok := claims["aud"].(string); ok && aud != "" {
-					targetClientID = aud
-				}
-			}
-		}
-	}
-	if targetClientID == "" {
-		return ""
-	}
-
-	client, err := s.repo.GetOAuthClient(ctx, targetClientID)
+	_, pubKeys, _, _, err := s.loadOIDCKeys(ctx, false)
 	if err != nil {
-		return ""
+		return nil, err
+	}
+	claims, typ, err := security.VerifyJWTWithType(hint, pubKeys, true)
+	if errors.Is(err, security.ErrUnknownSigningKey) {
+		if _, pubKeys, _, _, err = s.loadOIDCKeys(ctx, true); err != nil {
+			return nil, err
+		}
+		claims, typ, err = security.VerifyJWTWithType(hint, pubKeys, true)
+	}
+	if err != nil {
+		return nil, ErrOIDCInvalidToken
+	}
+	if typ == security.JWTTypeAccessToken {
+		return nil, ErrOIDCInvalidToken
+	}
+	if iss, _ := claims["iss"].(string); iss != s.cfg.PublicURL {
+		return nil, ErrOIDCInvalidToken
+	}
+	if sub, _ := claims["sub"].(string); sub == "" {
+		return nil, ErrOIDCInvalidToken
+	}
+	if security.FirstAudience(claims) == "" {
+		return nil, ErrOIDCInvalidToken
+	}
+	return claims, nil
+}
+
+// OIDCLogoutRequest carries RP-Initiated Logout 1.0 parameters.
+type OIDCLogoutRequest struct {
+	IDTokenHint           string
+	ClientID              string
+	PostLogoutRedirectURI string
+	State                 string
+}
+
+// OIDCLogoutDecision is the result of validating an RP-Initiated Logout request.
+type OIDCLogoutDecision struct {
+	// RedirectURL is the validated post_logout_redirect_uri (with state), or "" when none may be used.
+	RedirectURL string
+	// HintValid reports a valid id_token_hint whose client_id (if supplied) matches the ID Token audience.
+	HintValid bool
+	// HintSubject is the `sub` of a valid id_token_hint.
+	HintSubject string
+	// ClientID is the client resolved from id_token_hint / client_id.
+	ClientID string
+}
+
+// ResolveOIDCLogout validates an RP-Initiated Logout request (OIDC RP-Initiated Logout 1.0 Section 2/3):
+//   - id_token_hint must be a valid ID Token issued by this OP (expired ones are accepted);
+//   - when both id_token_hint and client_id are present they MUST refer to the same client;
+//   - post_logout_redirect_uri must exactly match one registered for that client.
+//
+// An invalid or mismatching request yields no redirect; callers must then require explicit user confirmation.
+func (s *Service) ResolveOIDCLogout(ctx context.Context, req OIDCLogoutRequest) OIDCLogoutDecision {
+	var d OIDCLogoutDecision
+	clientID := strings.TrimSpace(req.ClientID)
+
+	if hint := strings.TrimSpace(req.IDTokenHint); hint != "" {
+		claims, err := s.VerifyIDTokenHint(ctx, hint)
+		if err != nil {
+			return d // invalid hint: never redirect
+		}
+		aud := security.FirstAudience(claims)
+		if clientID != "" && !security.AudienceContains(claims, clientID) {
+			return d // client_id / id_token_hint mismatch
+		}
+		if clientID == "" {
+			clientID = aud
+		}
+		d.HintValid = true
+		d.HintSubject, _ = claims["sub"].(string)
+	}
+	d.ClientID = clientID
+
+	postLogoutURI := strings.TrimSpace(req.PostLogoutRedirectURI)
+	if postLogoutURI == "" || clientID == "" || s.repo == nil {
+		return d
+	}
+	client, err := s.repo.GetOAuthClient(ctx, clientID)
+	if err != nil || !client.Enabled {
+		return d
 	}
 	matched := false
 	for _, allowed := range client.PostLogoutRedirectURIs {
@@ -687,19 +895,40 @@ func (s *Service) ResolveOIDCLogoutRedirect(ctx context.Context, idTokenHint, cl
 		}
 	}
 	if !matched {
-		return ""
+		return d
 	}
-
 	u, err := url.Parse(postLogoutURI)
 	if err != nil {
-		return ""
+		return d
 	}
-	if strings.TrimSpace(state) != "" {
+	if strings.TrimSpace(req.State) != "" {
 		q := u.Query()
-		q.Set("state", state)
+		q.Set("state", req.State)
 		u.RawQuery = q.Encode()
 	}
-	return u.String()
+	d.RedirectURL = u.String()
+	return d
+}
+
+// OIDCLogoutInfo describes a pending RP-Initiated Logout for the confirmation screen.
+type OIDCLogoutInfo struct {
+	ClientID    string `json:"client_id,omitempty"`
+	ClientName  string `json:"client_name,omitempty"`
+	RedirectURL string `json:"redirect_url,omitempty"`
+}
+
+// GetOIDCLogoutInfo returns display information for the logout confirmation screen.
+func (s *Service) GetOIDCLogoutInfo(ctx context.Context, req OIDCLogoutRequest) *OIDCLogoutInfo {
+	d := s.ResolveOIDCLogout(ctx, req)
+	info := &OIDCLogoutInfo{RedirectURL: d.RedirectURL}
+	// Only reveal the client identity when it was authenticated by a valid hint or a registered redirect.
+	if d.ClientID != "" && (d.HintValid || d.RedirectURL != "") && s.repo != nil {
+		if c, err := s.repo.GetOAuthClient(ctx, d.ClientID); err == nil {
+			info.ClientID = c.ClientID
+			info.ClientName = c.ClientName
+		}
+	}
+	return info
 }
 
 // ParseMaxAge parses an optional OIDC max_age query parameter into seconds.

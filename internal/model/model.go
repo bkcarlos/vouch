@@ -214,13 +214,13 @@ type FailedLoginByUser struct {
 }
 
 type MultiIPSessionUser struct {
-	UserID        uuid.UUID `json:"user_id"`
-	Username      string    `json:"username"`
-	DisplayName   string    `json:"display_name"`
-	DistinctIPs   int64     `json:"distinct_ips"`
-	SessionCount  int64     `json:"session_count"`
-	IPAddresses   []string  `json:"ip_addresses"`
-	LastActiveAt  time.Time `json:"last_active_at"`
+	UserID       uuid.UUID `json:"user_id"`
+	Username     string    `json:"username"`
+	DisplayName  string    `json:"display_name"`
+	DistinctIPs  int64     `json:"distinct_ips"`
+	SessionCount int64     `json:"session_count"`
+	IPAddresses  []string  `json:"ip_addresses"`
+	LastActiveAt time.Time `json:"last_active_at"`
 }
 
 type SecurityAnomalyReport struct {
@@ -256,6 +256,8 @@ type MCPToken struct {
 	LastUsedAt  *time.Time `json:"last_used_at"`
 	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
 	CreatedAt   time.Time  `json:"created_at"`
+	// GrantID is set for tokens issued via the OAuth authorization code flow (not persisted on read paths).
+	GrantID *uuid.UUID `json:"-"`
 }
 
 type MCPTokenWithUser struct {
@@ -321,6 +323,7 @@ type OAuthRefreshToken struct {
 	TokenHash string     `json:"-"`
 	ClientID  string     `json:"client_id"`
 	UserID    uuid.UUID  `json:"user_id"`
+	GrantID   *uuid.UUID `json:"grant_id,omitempty"`
 	MaxRole   string     `json:"max_role"`
 	Scope     string     `json:"scope"`
 	AuthTime  time.Time  `json:"auth_time"`
@@ -344,6 +347,7 @@ type OIDCAccessToken struct {
 	TokenHash string     `json:"-"`
 	ClientID  string     `json:"client_id"`
 	UserID    uuid.UUID  `json:"user_id"`
+	GrantID   *uuid.UUID `json:"grant_id,omitempty"`
 	Scope     string     `json:"scope"`
 	ExpiresAt time.Time  `json:"expires_at"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -80,4 +81,29 @@ func TestLoadRejectsInvalidConfig(t *testing.T) {
 			t.Fatalf("expected error for negative VOUCH_SESSION_TTL")
 		}
 	})
+}
+
+func TestValidateIssuerURL(t *testing.T) {
+	cases := []struct {
+		raw           string
+		allowInsecure bool
+		wantErr       bool
+	}{
+		{"https://auth.example.com", false, false},
+		{"http://localhost:8080", false, false},
+		{"http://127.0.0.1:8080", false, false},
+		{"http://auth.internal", false, true},
+		{"http://auth.internal", true, false},
+		{"https://auth.example.com?x=1", false, true},
+		{"ftp://auth.example.com", true, true},
+	}
+	for _, c := range cases {
+		u, err := url.Parse(c.raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", c.raw, err)
+		}
+		if err := validateIssuerURL(u, c.allowInsecure); (err != nil) != c.wantErr {
+			t.Fatalf("validateIssuerURL(%q, %v) err=%v, wantErr=%v", c.raw, c.allowInsecure, err, c.wantErr)
+		}
+	}
 }

@@ -12,11 +12,21 @@ Vouch 是标准 **OpenID Connect 1.0 Provider (IdP)**，可直接为任意支持
 | --- | --- | --- |
 | Discovery | `GET /.well-known/openid-configuration` | OpenID Connect Discovery 1.0 元数据 |
 | JWKS | `GET /.well-known/jwks.json` | RS256 公钥集（RFC 7517） |
-| Authorization | `GET /oauth/authorize` | 授权码流程入口，支持 `nonce`、`state`、`prompt`（`none`/`login`/`consent`）、`max_age`、PKCE `S256` |
-| Token | `POST /oauth/token` | `authorization_code` 与 `refresh_token`（单次轮换），支持 `client_secret_basic` / `client_secret_post` / `none`（PKCE） |
-| UserInfo | `GET/POST /oauth/userinfo` | Bearer Access Token 获取标准用户声明 |
-| Revocation | `POST /oauth/revoke` | RFC 7009 令牌吊销（Access Token / Refresh Token） |
-| End Session | `GET/POST /oauth/logout` | RP-Initiated Logout 1.0（`id_token_hint`、`post_logout_redirect_uri`、`state`） |
+| Authorization | `GET/POST /oauth/authorize` | 授权码流程入口，支持 `nonce`、`state`、`prompt`（`none`/`login`/`consent`/`select_account`）、`max_age`、`id_token_hint`、`login_hint`、PKCE `S256`；授权响应携带 RFC 9207 `iss` 参数 |
+| Token | `POST /oauth/token` | `authorization_code` 与 `refresh_token`（单次轮换、支持 `scope` 收窄），支持 `client_secret_basic` / `client_secret_post` / `none`（PKCE） |
+| UserInfo | `GET/POST /oauth/userinfo` | Bearer Access Token（需含 `openid` scope）获取标准用户声明 |
+| Revocation | `POST /oauth/revoke` | RFC 7009 令牌吊销（需客户端认证；吊销 Refresh Token 会连带吊销同一授权下的 Access Token） |
+| End Session | `GET/POST /oauth/logout` | RP-Initiated Logout 1.0（`id_token_hint`、`client_id`、`post_logout_redirect_uri`、`state`） |
+
+### 协议行为要点
+
+- **PKCE**：仅支持 `S256`，提供 `code_challenge` 时必须显式传 `code_challenge_method=S256`；授权请求未带 `code_challenge` 时，令牌请求携带 `code_verifier` 会被拒绝（防 PKCE 降级）。
+- **客户端认证**：机密客户端支持 `client_secret_basic` 与 `client_secret_post`，但同一请求中不允许同时使用两种方式（RFC 6749 §2.3）。
+- **授权码 / Refresh Token 重放防护**：授权码被重复兑换、或已轮换的 Refresh Token 被再次使用时，Vouch 会吊销该授权下签发的全部令牌（RFC 6749 §4.1.2、RFC 9700 §4.14）。并发刷新同一 Refresh Token 也会触发该保护，客户端需串行刷新。
+- **Access Token 格式**：RS256 JWT，头部 `typ: at+jwt`（RFC 9068），不可被当作 ID Token 使用。
+- **不支持的参数**：`request` / `request_uri` / `registration` 会按 OIDC Core 返回 `request_not_supported` / `request_uri_not_supported` / `registration_not_supported`；Discovery 中显式声明 `request_parameter_supported=false`、`request_uri_parameter_supported=false`、`claims_parameter_supported=false`。
+- **登出确认**：携带有效 `id_token_hint`（且属于当前登录用户）时直接登出；否则展示登出确认页，防止第三方页面通过 GET 链接强制登出（Logout CSRF）。`client_id` 与 `id_token_hint` 同时出现时必须一致。仅当提供 `id_token_hint` 或 `client_id`，且 `post_logout_redirect_uri` 与注册值完全匹配时才会回跳。
+- **Issuer**：`VOUCH_PUBLIC_URL` 必须为 `https`（`localhost` / 回环地址除外），内网 HTTP 部署需显式设置 `VOUCH_ALLOW_INSECURE_PUBLIC_URL=true`。
 
 ---
 
@@ -26,6 +36,8 @@ Vouch 是标准 **OpenID Connect 1.0 Provider (IdP)**，可直接为任意支持
 - **可选外部密钥注入**：如需自行管理私钥，可配置以下环境变量之一（优先于数据库密钥签发）：
   - `VOUCH_OIDC_SIGNING_KEY_FILE=/path/to/oidc-rsa-private.pem`（推荐）
   - `VOUCH_OIDC_SIGNING_KEY_PEM="-----BEGIN PRIVATE KEY-----\n..."`
+- **密钥轮换**：在「应用配置 → OIDC 接入端点 → 签名密钥」中点击「轮换签名密钥」（或 `POST /api/admin/oidc-keys/rotate`）生成新的主密钥；旧密钥继续保留在 JWKS 中以验证已签发令牌，待旧令牌全部过期（默认 ID/Access Token 1 小时）后再「停用」（`DELETE /api/admin/oidc-keys/{kid}`）。使用外部密钥文件时需通过替换配置轮换。
+- **私钥静态加密**：配置 `VOUCH_OIDC_KEY_ENCRYPTION_KEY`（推荐 `openssl rand -base64 32` 生成）后，数据库中的私钥以 AES-256-GCM 加密存储，已有明文私钥会在启动时自动加密。**丢失该密钥将无法解密已存储的签名私钥**。
 
 ---
 
@@ -35,7 +47,7 @@ Vouch 是标准 **OpenID Connect 1.0 Provider (IdP)**，可直接为任意支持
 | --- | --- | --- |
 | `openid` | `iss`, `sub`, `aud`, `exp`, `iat`, `auth_time`, `nonce`, `at_hash` | `sub` 为用户不可变 UUID |
 | `profile` | `preferred_username`, `name`, `updated_at` | 用户名与显示名；若客户端绑定了 Vouch 应用，同时注入 `app_code`、`app_role` |
-| `email` | `email`, `email_verified` | 用户配置了邮箱时输出 |
+| `email` | `email`, `email_verified` | 用户配置了邮箱时输出；Vouch 不做邮箱验证，`email_verified` 默认为 `false`，仅当管理员确认邮箱可信时设置 `VOUCH_OIDC_EMAIL_VERIFIED=true` |
 | `roles` / `groups` | `roles`, `groups`, `app_code`, `app_role` | `roles` 与 `groups` 为用户的全局 Vouch 角色列表（如 `["super_admin", "dev"]`），兼容 Grafana / ArgoCD / OpenWebUI |
 | `offline_access` | 签发可轮换 `refresh_token` | 需同时在客户端启用 `refresh_token` 授权模式 |
 
@@ -67,7 +79,7 @@ scopes = openid profile email roles
 auth_url = https://auth.yourdomain.com/oauth/authorize
 token_url = https://auth.yourdomain.com/oauth/token
 api_url = https://auth.yourdomain.com/oauth/userinfo
-signout_redirect_url = https://auth.yourdomain.com/oauth/logout?post_logout_redirect_uri=https%3A%2F%2Fgrafana.yourdomain.com%2F
+signout_redirect_url = https://auth.yourdomain.com/oauth/logout?client_id=grafana&post_logout_redirect_uri=https%3A%2F%2Fgrafana.yourdomain.com%2F
 role_attribute_path = app_role == 'admin' && 'Admin' || app_role == 'editor' && 'Editor' || 'Viewer'
 ```
 
@@ -91,6 +103,8 @@ OAUTH_ADMIN_ROLES=super_admin
 OIDC 配置直接作为应用（App）的 `oidc` 子字段，通过现有应用管理 API 统一维护：
 
 - `GET /api/admin/oidc-info`：获取当前 OIDC 端点信息与活跃签名密钥摘要
+- `POST /api/admin/oidc-keys/rotate`：生成新的主签名密钥
+- `DELETE /api/admin/oidc-keys/{kid}`：停用（从 JWKS 移除）非主签名密钥
 - `GET /api/admin/apps`：列出全部应用（已开启 OIDC 的应用包含 `oidc` 字段）
 - `POST /api/admin/apps` / `PUT /api/admin/apps/{id}`：通过 `oidc` 字段启用、更新或关闭应用的 OIDC 接入（首次生成机密客户端密钥时在 `oidc_client_secret` 一次性返回）
 - `POST /api/admin/apps/{id}/oidc/rotate-secret`：轮换应用的 OIDC `client_secret`（一次性返回新密钥）

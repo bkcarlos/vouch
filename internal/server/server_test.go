@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -179,6 +180,75 @@ func TestOIDCStandardEndpoints(t *testing.T) {
 		}
 		if loc := rr.Header().Get("Location"); loc != "/login" {
 			t.Fatalf("Location = %q, want /login", loc)
+		}
+	})
+	t.Run("discovery declares unsupported request parameters and RFC 9207 iss", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil)
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		var doc map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &doc); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		for _, k := range []string{"request_parameter_supported", "request_uri_parameter_supported", "claims_parameter_supported"} {
+			if v, ok := doc[k]; !ok || v != false {
+				t.Fatalf("discovery[%q] = %v, want explicit false", k, v)
+			}
+		}
+		if doc["authorization_response_iss_parameter_supported"] != true {
+			t.Fatalf("expected authorization_response_iss_parameter_supported=true")
+		}
+	})
+
+	t.Run("POST /oauth/authorize is accepted and normalized to GET", func(t *testing.T) {
+		form := url.Values{"client_id": {"grafana"}, "response_type": {"code"}, "scope": {"openid"}}
+		req := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusSeeOther {
+			t.Fatalf("POST /oauth/authorize = %d, want 303", rr.Code)
+		}
+		loc, err := url.Parse(rr.Header().Get("Location"))
+		if err != nil || loc.Path != "/oauth/authorize" || loc.Query().Get("client_id") != "grafana" || loc.Query().Get("scope") != "openid" {
+			t.Fatalf("unexpected Location %q", rr.Header().Get("Location"))
+		}
+	})
+
+	t.Run("POST /oauth/logout is normalized to a top-level GET", func(t *testing.T) {
+		form := url.Values{"client_id": {"grafana"}, "state": {"xyz"}}
+		req := httptest.NewRequest(http.MethodPost, "/oauth/logout", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusSeeOther || !strings.HasPrefix(rr.Header().Get("Location"), "/oauth/logout?") {
+			t.Fatalf("POST /oauth/logout = %d Location=%q", rr.Code, rr.Header().Get("Location"))
+		}
+	})
+
+	t.Run("token endpoint rejects multiple client authentication methods", func(t *testing.T) {
+		form := url.Values{"grant_type": {"authorization_code"}, "code": {"x"}, "client_secret": {"s"}}
+		req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.SetBasicAuth("grafana", "s")
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "invalid_request") {
+			t.Fatalf("got %d %s, want 400 invalid_request", rr.Code, rr.Body.String())
+		}
+	})
+
+	t.Run("token endpoint reports unsupported_grant_type", func(t *testing.T) {
+		form := url.Values{"grant_type": {"password"}}
+		req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "unsupported_grant_type") {
+			t.Fatalf("got %d %s, want 400 unsupported_grant_type", rr.Code, rr.Body.String())
+		}
+		if rr.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("token responses must carry Cache-Control: no-store")
 		}
 	})
 }

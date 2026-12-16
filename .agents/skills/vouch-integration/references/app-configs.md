@@ -27,6 +27,8 @@ allow_assign_grafana_admin = true
 signout_redirect_url = https://auth.example.com/oauth/logout?client_id=grafana&post_logout_redirect_uri=https%3A%2F%2Fgrafana.example.com%2F
 ```
 
+> 说明：Grafana Generic OAuth 登出不会自动附带 `id_token_hint`，因此退出时 Vouch 会先展示一次「确认退出」页（防 Logout CSRF），用户确认后即回跳 Grafana。
+
 ---
 
 ## 2. OpenWebUI（环境变量 / Docker Compose）
@@ -35,7 +37,8 @@ signout_redirect_url = https://auth.example.com/oauth/logout?client_id=grafana&p
 
 ```env
 ENABLE_OAUTH_SIGNUP=true
-OAUTH_MERGE_ACCOUNTS_BY_EMAIL=true
+# 仅在确认 Vouch 邮箱均由管理员可信维护时再开启按邮箱合并（Vouch 的 email_verified 默认为 false）
+OAUTH_MERGE_ACCOUNTS_BY_EMAIL=false
 OAUTH_PROVIDER_NAME=Vouch
 OPENID_PROVIDER_URL=https://auth.example.com/.well-known/openid-configuration
 OAUTH_CLIENT_ID=openwebui
@@ -142,6 +145,8 @@ services:
       - --redirect-url=https://tool.example.com/oauth2/callback
       - --scope=openid profile email roles
       - --email-domain=*
+      # Vouch 无邮箱验证流程，email_verified 默认为 false；若未设置 VOUCH_OIDC_EMAIL_VERIFIED=true 须开启此项
+      - --insecure-oidc-allow-unverified-email=true
       - --cookie-secret=<32-byte-base64url-secret>
       - --cookie-secure=true
       - --upstream=http://127.0.0.1:3001

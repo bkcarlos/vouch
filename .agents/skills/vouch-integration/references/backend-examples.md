@@ -76,8 +76,11 @@ func (c *Client) AuthURL() (authURL, state, nonce, verifier string) {
 	return authURL, state, nonce, verifier
 }
 
-// ExchangeAndVerify 处理 OIDC 回调：换取 Token 并验签 ID Token。
-func (c *Client) ExchangeAndVerify(ctx context.Context, code, verifier, expectedNonce string) (*Claims, string, error) {
+// ExchangeAndVerify 处理 OIDC 回调：可选校验 RFC 9207 iss，换取 Token 并验签 ID Token。
+func (c *Client) ExchangeAndVerify(ctx context.Context, callbackIss, code, verifier, expectedNonce string) (*Claims, string, error) {
+	if callbackIss != "" && callbackIss != c.IssuerURL {
+		return nil, "", fmt.Errorf("issuer mismatch in authorization response")
+	}
 	tok, err := c.OAuth2Config.Exchange(ctx, code, oauth2.VerifierOption(verifier))
 	if err != nil {
 		return nil, "", fmt.Errorf("exchange code: %w", err)
@@ -101,10 +104,13 @@ func (c *Client) ExchangeAndVerify(ctx context.Context, code, verifier, expected
 }
 
 // LogoutURL 构造标准 RP-Initiated Logout 跳转链接。
+// 优先传 id_token_hint（可免确认直跳）；若无 id_token_hint 则传 client_id（展示确认页后再回跳）。
 func (c *Client) LogoutURL(idTokenHint, postLogoutRedirectURI string) string {
 	q := url.Values{}
 	if idTokenHint != "" {
 		q.Set("id_token_hint", idTokenHint)
+	} else {
+		q.Set("client_id", c.OAuth2Config.ClientID)
 	}
 	if postLogoutRedirectURI != "" {
 		q.Set("post_logout_redirect_uri", postLogoutRedirectURI)
@@ -181,6 +187,7 @@ export async function verifyVouchAccessToken(token: string) {
     issuer: VOUCH_ISSUER,
     audience: VOUCH_CLIENT_ID,
     algorithms: ["RS256"],
+    typ: "at+jwt", // RFC 9068：拒绝把 ID Token（typ: JWT）当 Access Token 使用
   });
   return {
     id: String(payload.sub),
@@ -198,6 +205,7 @@ export async function verifyVouchAccessToken(token: string) {
 
 ```python
 import os
+from urllib.parse import urlencode
 from authlib.integrations.starlette_client import OAuth
 from fastapi import FastAPI, Request
 from fastapi.responses import RedirectResponse
@@ -247,10 +255,12 @@ async def auth_callback(request: Request):
 async def logout(request: Request):
     id_token = request.session.pop("id_token", "")
     request.session.clear()
-    post_logout = str(request.base_url)
-    return RedirectResponse(
-        f"{VOUCH_ISSUER}/oauth/logout?id_token_hint={id_token}&post_logout_redirect_uri={post_logout}"
-    )
+    params = {"post_logout_redirect_uri": str(request.base_url)}
+    if id_token:
+        params["id_token_hint"] = id_token
+    else:
+        params["client_id"] = os.environ["VOUCH_CLIENT_ID"]
+    return RedirectResponse(f"{VOUCH_ISSUER}/oauth/logout?{urlencode(params)}")
 ```
 
 ---
@@ -283,7 +293,8 @@ export async function handleCallback() {
   return user.profile; // { sub, preferred_username, name, email, roles, app_role }
 }
 
-// 单点登出
+// 单点登出（oidc-client-ts 会自动附带 id_token_hint，实现免确认回跳）
+// 注意：若启用了 offline_access 静默刷新，请勿并发触发多个 signinSilent()，避免旋转 refresh_token 触发重用吊销。
 export function logout() {
   return userManager.signoutRedirect();
 }

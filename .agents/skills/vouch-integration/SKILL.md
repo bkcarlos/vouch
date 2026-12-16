@@ -29,13 +29,13 @@ Vouch 是标准的 **OpenID Connect 1.0 Provider (IdP)**，通过通用 OIDC 协
 
 | 能力 | 端点 | 说明 |
 | --- | --- | --- |
-| Discovery 元数据 | `GET /.well-known/openid-configuration` | 绝大多数 OIDC 客户端只需填此地址或 Issuer URL |
-| 公钥集（JWKS） | `GET /.well-known/jwks.json` | `RS256` 公钥，用于验证 `id_token` 与 `access_token` |
-| 授权端点 | `GET /oauth/authorize` | 支持 `code`、`state`、`nonce`、PKCE `S256`、`prompt`（`none`/`login`/`consent`）、`max_age` |
-| 令牌端点 | `POST /oauth/token` | 支持 `authorization_code` 与 `refresh_token`（单次轮换）；支持 `client_secret_basic` / `client_secret_post` / `none`（PKCE） |
-| 用户信息端点 | `GET/POST /oauth/userinfo` | 携带 `Authorization: Bearer <access_token>` 获取实时 Claims |
-| 令牌吊销 | `POST /oauth/revoke` | RFC 7009，吊销 Access Token / Refresh Token |
-| 单点登出 | `GET/POST /oauth/logout` | RP-Initiated Logout 1.0，支持 `id_token_hint`、`post_logout_redirect_uri`、`state` |
+| Discovery 元数据 | `GET /.well-known/openid-configuration` | 绝大多数 OIDC 客户端只需填此地址或 Issuer URL（显式声明不支持 `request`/`request_uri`/`claims` 参数，支持 RFC 9207 `iss`） |
+| 公钥集（JWKS） | `GET /.well-known/jwks.json` | `RS256` 公钥集（支持多把活跃密钥平滑轮换），用于验证 `id_token`（`typ: JWT`）与 `access_token`（`typ: at+jwt`） |
+| 授权端点 | `GET/POST /oauth/authorize` | 支持 `code`、`state`、`nonce`、PKCE `S256`、`prompt`（`none`/`login`/`consent`/`select_account`）、`max_age`、`id_token_hint`、`login_hint`；回调携带 RFC 9207 `iss` 参数 |
+| 令牌端点 | `POST /oauth/token` | 支持 `authorization_code` 与 `refresh_token`（单次轮换、支持 `scope` 收窄与重用检测）；机密客户端支持 `client_secret_basic` / `client_secret_post`（不可混用），公开客户端为 `none`（PKCE） |
+| 用户信息端点 | `GET/POST /oauth/userinfo` | 携带包含 `openid` scope 的 `Authorization: Bearer <access_token>` 获取实时 Claims（缺少 `openid` 返回 `403 insufficient_scope`） |
+| 令牌吊销 | `POST /oauth/revoke` | RFC 7009，需客户端认证（公开客户端需 `client_id`）；吊销 Refresh Token 会连带吊销同一授权下的全部 Access Token |
+| 单点登出 | `GET/POST /oauth/logout` | RP-Initiated Logout 1.0，支持 `id_token_hint`、`client_id`、`post_logout_redirect_uri`、`state` |
 
 ---
 
@@ -88,10 +88,10 @@ Vouch 是标准的 **OpenID Connect 1.0 Provider (IdP)**，通过通用 OIDC 协
 - **自研应用代码接入示例**（Go、Node.js / NextAuth、Python FastAPI、纯前端 SPA `oidc-client-ts` PKCE）：见 [references/backend-examples.md](./references/backend-examples.md)。
 
 无论哪种接入方式，必须遵循以下 **5 条安全红线**：
-1. **严格校验 `state` 与 `nonce`**：登录发起前生成高熵随机 `state` 与 `nonce` 存入受保护会话/Cookie，回调时逐一比对，防止登录 CSRF 与重放攻击。
-2. **使用 JWKS 验签 `id_token`**：必须校验签名（`RS256`）、`iss == <VOUCH_PUBLIC_URL>`、`aud == <client_id>`、`exp` 未过期。
-3. **Public / SPA 客户端强制 PKCE `S256`**：绝不在浏览器前端代码、移动端或公开仓库中硬编码 `client_secret`。
-4. **Refresh Token 轮换处理**：Vouch 的 Refresh Token 为**单次有效旋转令牌**，每次调用 `/oauth/token`（`grant_type=refresh_token`）都会签发新的 `refresh_token` 并作废旧令牌，业务端必须持久化更新后的 `refresh_token`。
+1. **严格校验 `state`、`nonce` 与回调 `iss`**：登录发起前生成高熵随机 `state` 与 `nonce` 存入受保护会话/Cookie，回调时逐一比对；支持 RFC 9207 的客户端应同时校验回调查询参数中的 `iss == <VOUCH_PUBLIC_URL>`（防 Mix-Up 攻击）。
+2. **使用 JWKS 验签并区分令牌类型**：验签 `id_token` 必须校验 `RS256` 签名、`iss == <VOUCH_PUBLIC_URL>`、`aud == <client_id>`、`exp` 未过期；独立 API 后端验签 `access_token` 时，须校验 JWT 头部 `typ == "at+jwt"`（RFC 9068），防止 ID Token 与 Access Token 混用。
+3. **Public / SPA 客户端强制显式 PKCE `S256`**：绝不在浏览器前端代码、移动端或公开仓库中硬编码 `client_secret`；发送 `code_challenge` 时必须显式传入 `code_challenge_method=S256`（Vouch 不支持 `plain` 或省略该参数）。
+4. **Refresh Token 轮换与串行刷新**：Vouch 的 Refresh Token 为**单次有效旋转令牌**，每次调用 `/oauth/token`（`grant_type=refresh_token`）都会签发新的 `refresh_token` 并作废旧令牌，业务端必须持久化新令牌并**加锁串行刷新**——授权码重放或已轮换的旧 Refresh Token 被再次使用（包括并发重复刷新）都会触发安全保护，立即吊销该授权下的全部 Access Token 与 Refresh Token。
 5. **敏感状态实时校验**：若业务系统需要感知用户在 Vouch 中被禁用或权限被撤销，除了短 `access_token` TTL 外，可按需调用 `/oauth/userinfo`（Vouch 会实时校验令牌吊销状态、用户活跃状态及最新应用角色）。
 
 ---
@@ -102,7 +102,7 @@ Vouch 是标准的 **OpenID Connect 1.0 Provider (IdP)**，通过通用 OIDC 协
 
 | Scope | 输出 Claims（ID Token & `/oauth/userinfo`） | 业务侧使用规范 |
 | --- | --- | --- |
-| `openid` | `iss`, `sub`, `aud`, `exp`, `iat`, `auth_time`, `nonce`, `at_hash` | **`sub` 为用户不可变 UUID，推荐作为业务库用户主键/外键**（改用户名或邮箱也不变） |
+| `openid` | `iss`, `sub`, `aud`, `exp`, `iat`, `auth_time`, `nonce`, `at_hash`, `acr`, `amr` | **`sub` 为用户不可变 UUID，推荐作为业务库用户主键/外键**（改用户名或邮箱也不变）；ID Token 附带 `acr: "1"` 与 `amr: ["pwd"]` |
 | `profile` | `preferred_username`, `name`, `updated_at`（外加 `app_code`, `app_role`） | `preferred_username` 为 ASCII 用户名，`name` 为展示名（无需任何 URL 解码） |
 | `email` | `email`, `email_verified` | 仅当用户在 Vouch 中配置了邮箱时输出；`email_verified` 默认 `false`（运维设置 `VOUCH_OIDC_EMAIL_VERIFIED=true` 后为 `true`），不要仅凭邮箱自动关联已有账号 |
 | `roles` / `groups` | `roles`, `groups`, `app_code`, `app_role` | `roles` 与 `groups` 均为用户的 Vouch 全局角色代码数组（如 `["super_admin", "dev"]`）；`app_role` 为该用户在当前应用内生效的单一最高权限角色（如 `admin` / `editor` / `user`） |
@@ -115,7 +115,8 @@ Vouch 是标准的 **OpenID Connect 1.0 Provider (IdP)**，通过通用 OIDC 协
 ```
 - `post_logout_redirect_uri` 必须在 Vouch 该应用的「登出回调地址」列表中精确匹配，否则 Vouch 会安全回退至 `/login`（防 Open Redirect）。
 - **强烈建议携带 `id_token_hint`**：带有效 `id_token_hint` 时 Vouch 直接登出并回跳；仅带 `client_id`（或都不带）时，Vouch 会先展示「确认退出」页面（防 Logout CSRF）。`client_id` 与 `id_token_hint` 同时出现时必须一致。
-- 若无需退出整个 Vouch 会话，仅需撤销客户端令牌，可在后端调用 `POST <VOUCH_PUBLIC_URL>/oauth/revoke`（携带 `token` 与客户端凭证）。
+- 若无需退出整个 Vouch 会话，仅需撤销客户端令牌，可在后端调用 `POST <VOUCH_PUBLIC_URL>/oauth/revoke`（携带 `token` 与客户端凭证；公开客户端携带 `client_id`）。吊销 `refresh_token` 时会连带吊销同一授权下签发的全部 `access_token`。
+- 支持 `GET` 与 `POST` 两种方式访问 `/oauth/logout`（跨站 POST 会自动 303 归一化为顶层 GET，确保 `SameSite=Lax` 会话 Cookie 生效）。
 
 ---
 
@@ -149,8 +150,13 @@ Vouch 是标准的 **OpenID Connect 1.0 Provider (IdP)**，通过通用 OIDC 协
 | --- | --- | --- |
 | 授权页报错 `redirect_uri does not match registered client` | 应用发送的 `redirect_uri` 与 Vouch 中配置的不完全一致（协议、端口、末尾斜杠或路径差异） | 在 Vouch `/admin/apps` 中核对并补充精确一致的回调地址 |
 | `/oauth/token` 返回 `invalid_client` | `client_id` 不存在、应用已停用，或机密客户端缺少/填错 `client_secret` | 核对应用是否启用、`Client ID` 是否正确；如遗失密钥，在 `/admin/apps` 点击「轮换密钥」并同步更新业务配置 |
-| `/oauth/token` 返回 `PKCE verification failed` 或 `missing code_challenge` | 公开客户端（`none`）或勾选了「强制 PKCE」的应用未发送 `code_challenge`（`S256`）或 `code_verifier` 不匹配 | 开启客户端 SDK 的 PKCE `S256` 支持，或对服务端应用改用机密客户端认证 |
+| `/oauth/token` 返回 `multiple client authentication methods are not allowed` | 同一请求同时在 HTTP Basic 头和 POST Body 中提交了 `client_secret` | 仅保留其中一种认证方式（推荐 `client_secret_basic`） |
+| `/oauth/token` 返回 `PKCE verification failed` / `missing code_challenge` / `code_challenge_method must be S256` | 公开客户端或「强制 PKCE」应用未发 `code_challenge`，或未显式传 `code_challenge_method=S256`，或授权未带 challenge 换票却带了 `code_verifier` | 开启客户端 SDK 的显式 PKCE `S256`，确保授权与换票两侧 PKCE 参数一致 |
+| 刷新令牌突然触发整组失效（`invalid_grant` 且 `/oauth/userinfo` 返回 `401`） | 发生了授权码重放，或客户端并发/重复使用了已轮换的旧 `refresh_token`，触发了 RFC 9700 重用吊销保护 | 在客户端刷新逻辑上加单飞锁（singleflight）保证串行刷新，并在每次刷新后原子持久化新的 `refresh_token` |
+| `/oauth/userinfo` 返回 `403 insufficient_scope` | Access Token 的 `scope` 中不包含 `openid` | 在授权请求的 `scope` 中包含 `openid` |
+| 第三方应用拒绝登录或提示邮箱未验证（如 `oauth2-proxy` / GitLab） | Vouch 无邮箱验证流程，`email_verified` 默认为 `false` | 优先以 `sub` 绑定账号；若第三方应用强校验 `email_verified`，在确认管理员录入邮箱可信后设置 `VOUCH_OIDC_EMAIL_VERIFIED=true`（或在 `oauth2-proxy` 中启用 `--insecure-oidc-allow-unverified-email=true`） |
 | 登录后未拿到 `refresh_token` | 请求的 `scope` 未包含 `offline_access`，或应用未勾选「允许 Refresh Token」 | 在客户端请求的 `scope` 中加入 `offline_access`，并确认 Vouch 应用已勾选「允许 Refresh Token」 |
 | Claims 中没有 `email` / `roles` / `app_role` | 客户端请求的 `scope` 缺少 `email` / `roles`（或 `groups`），或用户未设置邮箱 | 将客户端 `scope` 设为 `openid profile email roles`（或 `groups`），并在用户管理中补充邮箱 |
-| 退出登录后没有跳回业务应用而是停在 `/login` | `post_logout_redirect_uri` 未在 Vouch 应用中注册，或未传 `id_token_hint` / `client_id` 导致无法识别目标应用 | 在应用的「登出回调地址」中添加精确 URL，并在登出请求中携带 `id_token_hint` 或 `client_id` |
+| 退出登录后出现「退出 Vouch 登录？」确认页 | 登出请求未携带有效的 `id_token_hint`（例如仅传 `client_id`），触发了 RP-Initiated Logout 防 CSRF 确认 | 属于安全预期；若希望一键无感登出并回跳，请在登出 URL 中携带当前用户的 `id_token_hint` |
+| 退出登录后没有跳回业务应用而是停在 `/login` | `post_logout_redirect_uri` 未在 Vouch 应用中注册、未传 `id_token_hint` / `client_id`，或两者指向的客户端不一致 | 在应用的「登出回调地址」中添加精确 URL，确保 `id_token_hint` 与 `client_id`（若同时传）匹配同一应用 |
 | 本地开发提示 `unsupported redirect_uri` | 使用了非本机的明文 `http://` 地址（如 `http://192.168.1.10:3000/callback`） | 生产必须使用 `https://`；本地开发请使用 `http://localhost:<port>/...` 或 `http://127.0.0.1:<port>/...` |

@@ -49,8 +49,8 @@ curl -sS -X DELETE https://auth.yourdomain.com/api/auth/mcp-token \
 
 | 角色（`role`） | 工具数 | 能力边界 |
 | --- | --- | --- |
-| `auditor`（或 `viewer`） | 8 | 只读异常分析与审计查询（`analyze_security_anomalies`、`list_audit_logs`、`list_active_sessions`、`list_users`、`get_user_detail`、`list_apps`、`list_grants`、`list_roles`） |
-| `operator` | 14 | `auditor` + 应急止损与业务授权（`kick_user_sessions`、`revoke_session`、`update_user` 非超管、`grant_app_access`、`revoke_app_access` 非 `vouch-mcp`、`set_user_roles` 非系统角色） |
-| `admin` | 21 | 完整管理能力（含创建/删除用户、重置密码、管理应用、创建/更新/删除角色、调整 `vouch-mcp` 与 `super_admin` 授权） |
+| `auditor`（或 `viewer`） | 9 | 只读异常分析、审计与 OIDC 端点查询（`analyze_security_anomalies`、`list_audit_logs`、`list_active_sessions`、`list_users`、`get_user_detail`、`list_apps`、`list_grants`、`list_roles`、`get_oidc_info`） |
+| `operator` | 15 | `auditor` + 应急止损与业务授权（`kick_user_sessions`、`revoke_session`、`update_user` 非超管、`grant_app_access`、`revoke_app_access` 非 `vouch-mcp`、`set_user_roles` 非系统角色） |
+| `admin` | 26 | 完整管理能力（含创建/删除用户、重置密码、创建/更新/删除应用与 OIDC 完整配置、轮换应用 Client Secret、轮换/停用 OIDC 签名密钥、创建/更新/删除角色、调整 `vouch-mcp` 与 `super_admin` 授权） |
 
 > 超级管理员默认拥有 `admin` 级 MCP 权限；普通用户需在后台「权限授权」中显式授予 `vouch-mcp` 角色。若服务端配置 `VOUCH_MCP_READONLY=true`，全局所有 MCP 连接将强制封顶为 `auditor`。

@@ -22,6 +22,7 @@ import (
 	"vouch/internal/repository"
 	"vouch/internal/server"
 	"vouch/internal/service"
+	"vouch/internal/version"
 	"vouch/web"
 )
 
@@ -50,6 +51,9 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "version", "-v", "--version":
+			fmt.Println(version.String())
+			return
 		case "-h", "--help", "help":
 			printMainUsage()
 			return
@@ -73,6 +77,7 @@ func printMainUsage() {
   vouch [serve]             启动 HTTP 认证中心服务（默认）
   vouch user <子命令> ...   命令行管理用户（运行 'vouch user --help' 查看详情）
   vouch mcp [--readonly]    以 Stdio 模式启动 MCP Server（供 LLM / Agent 接入）
+  vouch version             显示服务版本号与构建信息
   vouch help                显示帮助信息
 `)
 }
@@ -157,6 +162,9 @@ func runServer() error {
 	}
 	if err := mgr.Add("http-server", func(_ context.Context) error {
 		logger.Info("vouch server starting",
+			"version", version.Version,
+			"commit", version.Commit,
+			"build_time", version.BuildTime,
 			"addr", cfg.ListenAddr,
 			"public_url", cfg.PublicURL,
 			"cookie_domain", cfg.CookieDomain,

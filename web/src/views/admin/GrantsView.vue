@@ -83,7 +83,7 @@ async function revokeGrant(g: GrantDetail) {
       <div>
         <h1 class="text-xl font-semibold text-slate-900">权限授权</h1>
         <p class="text-sm text-slate-500 mt-1">
-          管理单用户的应用直授权限与透传角色（X-User-Role）；优先级高于「角色管理」，适合例外覆盖或临时授权
+          管理单用户的应用直授权限与应用内角色（OIDC app_role）；优先级高于「角色管理」，适合例外覆盖或临时授权
         </p>
       </div>
       <button
@@ -174,7 +174,7 @@ async function revokeGrant(g: GrantDetail) {
           </select>
         </div>
         <div>
-          <label class="block text-sm font-medium text-slate-700 mb-1">应用角色（写入 X-User-Role）</label>
+          <label class="block text-sm font-medium text-slate-700 mb-1">应用角色（注入 OIDC app_role）</label>
           <input
             v-model="form.role"
             required

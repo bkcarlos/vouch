@@ -4,10 +4,15 @@ import (
 	"net/http"
 
 	"vouch/internal/service"
+	"vouch/internal/version"
 )
 
 func (h *Handler) Healthz(w http.ResponseWriter, _ *http.Request) {
-	writeData(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeData(w, http.StatusOK, map[string]string{
+		"status":  "ok",
+		"version": version.Version,
+		"commit":  version.Commit,
+	})
 }
 
 func (h *Handler) Readyz(w http.ResponseWriter, r *http.Request) {

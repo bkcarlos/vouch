@@ -82,8 +82,42 @@ func TestMCPHTTPAuthAndProtocol(t *testing.T) {
 
 		_, toolsResp := call(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 		tools := toolsResp["result"].(map[string]any)["tools"].([]any)
-		if len(tools) != 21 {
-			t.Fatalf("expected 21 MCP tools, got %d", len(tools))
+		if len(tools) != 26 {
+			t.Fatalf("expected 26 MCP tools, got %d", len(tools))
+		}
+		toolNames := make(map[string]map[string]any, len(tools))
+		for _, item := range tools {
+			tm := item.(map[string]any)
+			toolNames[tm["name"].(string)] = tm
+		}
+		for _, want := range []string{
+			"delete_app",
+			"rotate_app_oidc_secret",
+			"get_oidc_info",
+			"rotate_oidc_signing_key",
+			"retire_oidc_signing_key",
+		} {
+			if _, ok := toolNames[want]; !ok {
+				t.Fatalf("expected MCP tool %q to be registered", want)
+			}
+		}
+		updateProps := toolNames["update_app"]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		for _, field := range []string{
+			"oidc_enabled",
+			"client_id",
+			"allowed_scopes",
+			"grant_types",
+			"token_endpoint_auth_method",
+			"require_pkce",
+			"id_token_ttl_seconds",
+			"access_token_ttl_seconds",
+			"refresh_token_ttl_seconds",
+			"icon_url",
+			"sort_order",
+		} {
+			if _, ok := updateProps[field]; !ok {
+				t.Fatalf("expected update_app inputSchema to include %q", field)
+			}
 		}
 
 		_, promptResp := call(`{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"security-anomaly-audit","arguments":{"window_hours":"12"}}}`)
@@ -93,7 +127,7 @@ func TestMCPHTTPAuthAndProtocol(t *testing.T) {
 		}
 	})
 
-	t.Run("readonly mode caps all users to auditor (8 tools) and blocks mutating calls", func(t *testing.T) {
+	t.Run("readonly mode caps all users to auditor (9 tools) and blocks mutating calls", func(t *testing.T) {
 		roSrv := NewServer(nil, logger, WithAuthFunc(authFn), WithReadOnly(true))
 
 		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
@@ -103,8 +137,8 @@ func TestMCPHTTPAuthAndProtocol(t *testing.T) {
 		var listOut map[string]any
 		_ = json.Unmarshal(rr.Body.Bytes(), &listOut)
 		tools := listOut["result"].(map[string]any)["tools"].([]any)
-		if len(tools) != 8 {
-			t.Fatalf("expected 8 read-only tools, got %d", len(tools))
+		if len(tools) != 9 {
+			t.Fatalf("expected 9 read-only tools, got %d", len(tools))
 		}
 
 		req2 := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_user","arguments":{"username":"alice"}}}`))
@@ -178,9 +212,9 @@ func TestMCPRoleBasedToolFilteringAndAuth(t *testing.T) {
 		tok   string
 		count int
 	}{
-		{"tok-auditor", 8},
-		{"tok-operator", 14},
-		{"tok-admin", 21},
+		{"tok-auditor", 9},
+		{"tok-operator", 15},
+		{"tok-admin", 26},
 	} {
 		_, resp := call(tc.tok, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 		tools := resp["result"].(map[string]any)["tools"].([]any)
@@ -189,8 +223,10 @@ func TestMCPRoleBasedToolFilteringAndAuth(t *testing.T) {
 		}
 	}
 
-	_, callResp := call("tok-operator", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_user","arguments":{"username":"alice"}}}`)
-	if callResp["result"].(map[string]any)["isError"] != true {
-		t.Fatalf("expected operator calling delete_user to return isError=true")
+	for _, deniedTool := range []string{"delete_user", "delete_app", "rotate_app_oidc_secret", "rotate_oidc_signing_key", "retire_oidc_signing_key"} {
+		_, callResp := call("tok-operator", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"`+deniedTool+`","arguments":{}}}`)
+		if callResp["result"].(map[string]any)["isError"] != true {
+			t.Fatalf("expected operator calling %s to return isError=true", deniedTool)
+		}
 	}
 }

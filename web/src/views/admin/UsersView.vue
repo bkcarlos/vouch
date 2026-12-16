@@ -270,7 +270,7 @@ async function deleteUser(u: User) {
         </div>
 
         <div>
-          <label class="block text-sm font-medium text-slate-700 mb-1">用户名（ASCII，用于 X-User-Name）</label>
+          <label class="block text-sm font-medium text-slate-700 mb-1">用户名（ASCII，用于 OIDC preferred_username）</label>
           <input
             v-model="form.username"
             :disabled="!!editingUser"

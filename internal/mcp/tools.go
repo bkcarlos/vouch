@@ -400,7 +400,7 @@ func (s *Server) registerTools() {
 			requiredRole: model.MCPRoleOperator,
 			def: toolDef{
 				Name:        "grant_app_access",
-				Description: "[角色: operator+] 为用户授予或更新指定应用的访问权限与角色（写入下游 X-User-Role）。注：修改 vouch-mcp 自身权限需要 admin 角色。",
+				Description: "[角色: operator+] 为用户授予或更新指定应用的访问权限与角色（注入 OIDC ID Token / UserInfo 的 app_role）。注：修改 vouch-mcp 自身权限需要 admin 角色。",
 				InputSchema: objSchema(map[string]any{
 					"username": map[string]any{"type": "string", "description": "用户名或用户 UUID"},
 					"app_code": map[string]any{"type": "string", "description": "应用 code 或应用 UUID"},
@@ -636,20 +636,30 @@ func (s *Server) registerTools() {
 			requiredRole: model.MCPRoleAdmin,
 			def: toolDef{
 				Name:        "create_app",
-				Description: "[角色: admin] 注册一个新的应用到 Vouch（支持直接配置 OIDC 回调地址与认证方式）。",
+				Description: "[角色: admin] 注册一个新的应用到 Vouch（支持完整 OIDC 配置，启用 OIDC 且为机密客户端时响应中的 oidc_client_secret 仅返回这一次）。",
 				InputSchema: objSchema(map[string]any{
 					"code":                       map[string]any{"type": "string", "description": "应用唯一标识（默认同时作为 OIDC client_id），如 grafana"},
 					"name":                       map[string]any{"type": "string", "description": "应用展示名称"},
 					"access_mode":                map[string]any{"type": "string", "enum": []string{"restricted", "authenticated", "public"}, "description": "访问模式，默认 restricted"},
 					"default_role":               map[string]any{"type": "string", "description": "默认应用角色（注入 app_role），默认 user"},
 					"home_url":                   map[string]any{"type": "string", "description": "门户入口 URL"},
+					"icon_url":                   map[string]any{"type": "string", "description": "应用图标 URL（可选）"},
 					"description":                map[string]any{"type": "string", "description": "应用描述"},
 					"show_in_portal":             map[string]any{"type": "boolean", "description": "是否在应用门户展示，默认 true"},
 					"enabled":                    map[string]any{"type": "boolean", "description": "是否启用，默认 true"},
+					"sort_order":                 map[string]any{"type": "integer", "description": "门户排序权重，默认 100"},
+					"oidc_enabled":               map[string]any{"type": "boolean", "description": "是否启用 OIDC（省略时，若提供 redirect_uris 则自动启用）"},
+					"client_id":                  map[string]any{"type": "string", "description": "自定义 OIDC Client ID（留空默认复用应用 code）"},
 					"redirect_uris":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "OIDC 回调地址列表；提供后自动启用 OIDC 登录"},
 					"post_logout_redirect_uris":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "OIDC 登出回调地址列表（可选）"},
+					"allowed_scopes":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "允许的 OIDC Scopes（默认 openid/profile/email/roles/groups/offline_access）"},
+					"grant_types":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "允许的授权类型（authorization_code、refresh_token）"},
 					"token_endpoint_auth_method": map[string]any{"type": "string", "enum": []string{"client_secret_basic", "client_secret_post", "none"}, "description": "OIDC 认证方式，默认 client_secret_basic"},
+					"require_pkce":               map[string]any{"type": "boolean", "description": "是否强制 PKCE (S256)；认证方式为 none 时自动强制开启"},
 					"skip_consent":               map[string]any{"type": "boolean", "description": "是否跳过授权确认页（内部应用无感 SSO），默认 true"},
+					"id_token_ttl_seconds":       map[string]any{"type": "integer", "description": "ID Token 有效期（秒，默认 3600）"},
+					"access_token_ttl_seconds":   map[string]any{"type": "integer", "description": "Access Token 有效期（秒，默认 3600）"},
+					"refresh_token_ttl_seconds":  map[string]any{"type": "integer", "description": "Refresh Token 有效期（秒，默认 2592000）"},
 				}, "code", "name"),
 				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false},
 			},
@@ -661,12 +671,22 @@ func (s *Server) registerTools() {
 					AccessMode              string   `json:"access_mode"`
 					DefaultRole             string   `json:"default_role"`
 					HomeURL                 string   `json:"home_url"`
+					IconURL                 string   `json:"icon_url"`
 					ShowInPortal            *bool    `json:"show_in_portal"`
 					Enabled                 *bool    `json:"enabled"`
+					SortOrder               *int     `json:"sort_order"`
+					OIDCEnabled             *bool    `json:"oidc_enabled"`
+					ClientID                string   `json:"client_id"`
 					RedirectURIs            []string `json:"redirect_uris"`
 					PostLogoutRedirectURIs  []string `json:"post_logout_redirect_uris"`
+					AllowedScopes           []string `json:"allowed_scopes"`
+					GrantTypes              []string `json:"grant_types"`
 					TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+					RequirePKCE             bool     `json:"require_pkce"`
 					SkipConsent             *bool    `json:"skip_consent"`
+					IDTokenTTLSeconds       int      `json:"id_token_ttl_seconds"`
+					AccessTokenTTLSeconds   int      `json:"access_token_ttl_seconds"`
+					RefreshTokenTTLSeconds  int      `json:"refresh_token_ttl_seconds"`
 				}
 				if err := json.Unmarshal(raw, &in); err != nil {
 					return nil, err
@@ -679,18 +699,33 @@ func (s *Server) registerTools() {
 				if in.Enabled != nil {
 					enabled = *in.Enabled
 				}
+				sortOrder := 100
+				if in.SortOrder != nil {
+					sortOrder = *in.SortOrder
+				}
+				enableOIDC := len(in.RedirectURIs) > 0
+				if in.OIDCEnabled != nil {
+					enableOIDC = *in.OIDCEnabled
+				}
 				var oidcIn *service.AppOIDCInput
-				if len(in.RedirectURIs) > 0 {
+				if enableOIDC {
 					skipConsent := true
 					if in.SkipConsent != nil {
 						skipConsent = *in.SkipConsent
 					}
 					oidcIn = &service.AppOIDCInput{
 						Enabled:                 true,
+						ClientID:                in.ClientID,
 						RedirectURIs:            in.RedirectURIs,
 						PostLogoutRedirectURIs:  in.PostLogoutRedirectURIs,
+						AllowedScopes:           in.AllowedScopes,
+						GrantTypes:              in.GrantTypes,
 						TokenEndpointAuthMethod: in.TokenEndpointAuthMethod,
+						RequirePKCE:             in.RequirePKCE,
 						SkipConsent:             skipConsent,
+						IDTokenTTLSeconds:       in.IDTokenTTLSeconds,
+						AccessTokenTTLSeconds:   in.AccessTokenTTLSeconds,
+						RefreshTokenTTLSeconds:  in.RefreshTokenTTLSeconds,
 					}
 				}
 				return s.svc.AdminCreateApp(ctx, authCtx.User, service.AppInput{
@@ -700,9 +735,10 @@ func (s *Server) registerTools() {
 					AccessMode:   in.AccessMode,
 					DefaultRole:  in.DefaultRole,
 					HomeURL:      in.HomeURL,
+					IconURL:      in.IconURL,
 					ShowInPortal: showPortal,
 					Enabled:      enabled,
-					SortOrder:    100,
+					SortOrder:    sortOrder,
 					OIDC:         oidcIn,
 				}, ip, auditUA(authCtx))
 			},
@@ -711,35 +747,57 @@ func (s *Server) registerTools() {
 			requiredRole: model.MCPRoleAdmin,
 			def: toolDef{
 				Name:        "update_app",
-				Description: "[角色: admin] 修改应用的访问策略（如从 public/authenticated 收紧为 restricted）、启停状态、门户链接或 OIDC 回调地址。",
+				Description: "[角色: admin] 修改应用的访问策略、启停状态、门户信息或完整 OIDC 配置（支持启用/关闭 OIDC、修改回调地址、认证方式、Scopes、Grant Types、PKCE 与 Token TTL）。",
 				InputSchema: objSchema(map[string]any{
-					"app_code":                  map[string]any{"type": "string", "description": "目标应用 code 或 UUID"},
-					"name":                      map[string]any{"type": "string"},
-					"description":               map[string]any{"type": "string"},
-					"access_mode":               map[string]any{"type": "string", "enum": []string{"restricted", "authenticated", "public"}},
-					"default_role":              map[string]any{"type": "string"},
-					"home_url":                  map[string]any{"type": "string"},
-					"show_in_portal":            map[string]any{"type": "boolean"},
-					"enabled":                   map[string]any{"type": "boolean"},
-					"redirect_uris":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"post_logout_redirect_uris": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"skip_consent":              map[string]any{"type": "boolean"},
+					"app_code":                   map[string]any{"type": "string", "description": "目标应用 code 或 UUID"},
+					"name":                       map[string]any{"type": "string"},
+					"description":                map[string]any{"type": "string"},
+					"access_mode":                map[string]any{"type": "string", "enum": []string{"restricted", "authenticated", "public"}},
+					"default_role":               map[string]any{"type": "string"},
+					"home_url":                   map[string]any{"type": "string"},
+					"icon_url":                   map[string]any{"type": "string"},
+					"show_in_portal":             map[string]any{"type": "boolean"},
+					"enabled":                    map[string]any{"type": "boolean"},
+					"sort_order":                 map[string]any{"type": "integer"},
+					"oidc_enabled":               map[string]any{"type": "boolean", "description": "显式设为 false 可关闭并移除该应用的 OIDC 客户端配置；设为 true 可开启 OIDC"},
+					"client_id":                  map[string]any{"type": "string", "description": "仅在首次为应用开启 OIDC 时生效（留空复用 code）；已有 OIDC 配置的 client_id 保持锁定"},
+					"redirect_uris":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"post_logout_redirect_uris":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"allowed_scopes":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"grant_types":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"token_endpoint_auth_method": map[string]any{"type": "string", "enum": []string{"client_secret_basic", "client_secret_post", "none"}},
+					"require_pkce":               map[string]any{"type": "boolean"},
+					"skip_consent":               map[string]any{"type": "boolean"},
+					"id_token_ttl_seconds":       map[string]any{"type": "integer"},
+					"access_token_ttl_seconds":   map[string]any{"type": "integer"},
+					"refresh_token_ttl_seconds":  map[string]any{"type": "integer"},
 				}, "app_code"),
 				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
 			},
 			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
 				var in struct {
-					AppCode                string    `json:"app_code"`
-					Name                   *string   `json:"name"`
-					Description            *string   `json:"description"`
-					AccessMode             *string   `json:"access_mode"`
-					DefaultRole            *string   `json:"default_role"`
-					HomeURL                *string   `json:"home_url"`
-					ShowInPortal           *bool     `json:"show_in_portal"`
-					Enabled                *bool     `json:"enabled"`
-					RedirectURIs           *[]string `json:"redirect_uris"`
-					PostLogoutRedirectURIs *[]string `json:"post_logout_redirect_uris"`
-					SkipConsent            *bool     `json:"skip_consent"`
+					AppCode                 string    `json:"app_code"`
+					Name                    *string   `json:"name"`
+					Description             *string   `json:"description"`
+					AccessMode              *string   `json:"access_mode"`
+					DefaultRole             *string   `json:"default_role"`
+					HomeURL                 *string   `json:"home_url"`
+					IconURL                 *string   `json:"icon_url"`
+					ShowInPortal            *bool     `json:"show_in_portal"`
+					Enabled                 *bool     `json:"enabled"`
+					SortOrder               *int      `json:"sort_order"`
+					OIDCEnabled             *bool     `json:"oidc_enabled"`
+					ClientID                *string   `json:"client_id"`
+					RedirectURIs            *[]string `json:"redirect_uris"`
+					PostLogoutRedirectURIs  *[]string `json:"post_logout_redirect_uris"`
+					AllowedScopes           *[]string `json:"allowed_scopes"`
+					GrantTypes              *[]string `json:"grant_types"`
+					TokenEndpointAuthMethod *string   `json:"token_endpoint_auth_method"`
+					RequirePKCE             *bool     `json:"require_pkce"`
+					SkipConsent             *bool     `json:"skip_consent"`
+					IDTokenTTLSeconds       *int      `json:"id_token_ttl_seconds"`
+					AccessTokenTTLSeconds   *int      `json:"access_token_ttl_seconds"`
+					RefreshTokenTTLSeconds  *int      `json:"refresh_token_ttl_seconds"`
 				}
 				if err := json.Unmarshal(raw, &in); err != nil {
 					return nil, err
@@ -775,13 +833,33 @@ func (s *Server) registerTools() {
 				if in.HomeURL != nil {
 					upd.HomeURL = *in.HomeURL
 				}
+				if in.IconURL != nil {
+					upd.IconURL = *in.IconURL
+				}
 				if in.ShowInPortal != nil {
 					upd.ShowInPortal = *in.ShowInPortal
 				}
 				if in.Enabled != nil {
 					upd.Enabled = *in.Enabled
 				}
-				if in.RedirectURIs != nil || in.PostLogoutRedirectURIs != nil || in.SkipConsent != nil {
+				if in.SortOrder != nil {
+					upd.SortOrder = *in.SortOrder
+				}
+				hasOIDCField := in.OIDCEnabled != nil ||
+					in.ClientID != nil ||
+					in.RedirectURIs != nil ||
+					in.PostLogoutRedirectURIs != nil ||
+					in.AllowedScopes != nil ||
+					in.GrantTypes != nil ||
+					in.TokenEndpointAuthMethod != nil ||
+					in.RequirePKCE != nil ||
+					in.SkipConsent != nil ||
+					in.IDTokenTTLSeconds != nil ||
+					in.AccessTokenTTLSeconds != nil ||
+					in.RefreshTokenTTLSeconds != nil
+				if in.OIDCEnabled != nil && !*in.OIDCEnabled {
+					upd.OIDC = &service.AppOIDCInput{Enabled: false}
+				} else if hasOIDCField {
 					oidcUpd := &service.AppOIDCInput{Enabled: true, SkipConsent: true}
 					if existing.OIDC != nil {
 						oidcUpd.ClientID = existing.OIDC.ClientID
@@ -796,22 +874,146 @@ func (s *Server) registerTools() {
 						oidcUpd.AccessTokenTTLSeconds = existing.OIDC.AccessTokenTTLSeconds
 						oidcUpd.RefreshTokenTTLSeconds = existing.OIDC.RefreshTokenTTLSeconds
 					}
+					if in.ClientID != nil && existing.OIDC == nil {
+						oidcUpd.ClientID = *in.ClientID
+					}
 					if in.RedirectURIs != nil {
 						oidcUpd.RedirectURIs = *in.RedirectURIs
 					}
 					if in.PostLogoutRedirectURIs != nil {
 						oidcUpd.PostLogoutRedirectURIs = *in.PostLogoutRedirectURIs
 					}
+					if in.AllowedScopes != nil {
+						oidcUpd.AllowedScopes = *in.AllowedScopes
+					}
+					if in.GrantTypes != nil {
+						oidcUpd.GrantTypes = *in.GrantTypes
+					}
+					if in.TokenEndpointAuthMethod != nil {
+						oidcUpd.TokenEndpointAuthMethod = *in.TokenEndpointAuthMethod
+					}
+					if in.RequirePKCE != nil {
+						oidcUpd.RequirePKCE = *in.RequirePKCE
+					}
 					if in.SkipConsent != nil {
 						oidcUpd.SkipConsent = *in.SkipConsent
+					}
+					if in.IDTokenTTLSeconds != nil {
+						oidcUpd.IDTokenTTLSeconds = *in.IDTokenTTLSeconds
+					}
+					if in.AccessTokenTTLSeconds != nil {
+						oidcUpd.AccessTokenTTLSeconds = *in.AccessTokenTTLSeconds
+					}
+					if in.RefreshTokenTTLSeconds != nil {
+						oidcUpd.RefreshTokenTTLSeconds = *in.RefreshTokenTTLSeconds
 					}
 					upd.OIDC = oidcUpd
 				}
 				return s.svc.AdminUpdateApp(ctx, authCtx.User, existing.ID, upd, ip, auditUA(authCtx))
 			},
 		},
+		{
+			requiredRole: model.MCPRoleAdmin,
+			def: toolDef{
+				Name:        "delete_app",
+				Description: "[角色: admin] 删除指定应用，并级联清理其 OIDC 客户端配置、相关令牌与授权记录（禁止删除内置 vouch-mcp）。",
+				InputSchema: objSchema(map[string]any{
+					"app_code": map[string]any{"type": "string", "description": "目标应用 code 或 UUID"},
+				}, "app_code"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					AppCode string `json:"app_code"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				existing, err := s.resolveApp(ctx, in.AppCode)
+				if err != nil {
+					return nil, err
+				}
+				if strings.EqualFold(existing.Code, model.MCPAppCode) {
+					return nil, errors.New("不能删除内置应用 vouch-mcp")
+				}
+				if err := s.svc.AdminDeleteApp(ctx, authCtx.User, existing.ID, ip, auditUA(authCtx)); err != nil {
+					return nil, err
+				}
+				return map[string]any{"deleted": true, "app_code": existing.Code, "app_id": existing.ID.String()}, nil
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAdmin,
+			def: toolDef{
+				Name:        "rotate_app_oidc_secret",
+				Description: "[角色: admin] 轮换指定应用的 OIDC Client Secret（旧密钥立即失效，响应中的 oidc_client_secret 仅返回这一次）。",
+				InputSchema: objSchema(map[string]any{
+					"app_code": map[string]any{"type": "string", "description": "目标应用 code 或 UUID"},
+				}, "app_code"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					AppCode string `json:"app_code"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				existing, err := s.resolveApp(ctx, in.AppCode)
+				if err != nil {
+					return nil, err
+				}
+				return s.svc.AdminRotateAppOIDCSecret(ctx, authCtx.User, existing.ID, ip, auditUA(authCtx))
+			},
+		},
 
-		// ==================== D. 轻量角色管理（auditor / operator / admin） ====================
+		// ==================== D. OIDC Provider 与签名密钥管理（auditor / admin） ====================
+		{
+			requiredRole: model.MCPRoleAuditor,
+			def: toolDef{
+				Name:        "get_oidc_info",
+				Description: "[角色: auditor+] 查看 Vouch OIDC Provider 接入端点（Issuer/Discovery/JWKS/Token/UserInfo/EndSession）与当前活跃签名密钥（kid、来源、是否主密钥、是否落盘加密）状态。",
+				InputSchema: objSchema(map[string]any{}),
+				Annotations: toolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, _ *model.MCPAuthContext, _ json.RawMessage, _ string) (any, error) {
+				return s.svc.GetOIDCProviderInfo(ctx)
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAdmin,
+			def: toolDef{
+				Name:        "rotate_oidc_signing_key",
+				Description: "[角色: admin] 生成新的 RS256 OIDC 主签名密钥（旧密钥保留在 JWKS 中用于平滑验证已签发令牌，直到手动停用）。",
+				InputSchema: objSchema(map[string]any{}),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, _ json.RawMessage, ip string) (any, error) {
+				return s.svc.RotateOIDCSigningKey(ctx, authCtx.User, ip, auditUA(authCtx))
+			},
+		},
+		{
+			requiredRole: model.MCPRoleAdmin,
+			def: toolDef{
+				Name:        "retire_oidc_signing_key",
+				Description: "[角色: admin] 从 JWKS 停用并移除指定的非主签名密钥（停用后该密钥签发且尚未过期的令牌将无法再通过验签）。",
+				InputSchema: objSchema(map[string]any{
+					"kid": map[string]any{"type": "string", "description": "要停用的非主签名密钥 ID（可通过 get_oidc_info 查询）"},
+				}, "kid"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
+			},
+			handler: func(ctx context.Context, authCtx *model.MCPAuthContext, raw json.RawMessage, ip string) (any, error) {
+				var in struct {
+					KID string `json:"kid"`
+				}
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+				return s.svc.RetireOIDCSigningKey(ctx, authCtx.User, in.KID, ip, auditUA(authCtx))
+			},
+		},
+
+		// ==================== E. 轻量角色管理（auditor / operator / admin） ====================
 		{
 			requiredRole: model.MCPRoleAuditor,
 			def: toolDef{
@@ -888,7 +1090,7 @@ func (s *Server) registerTools() {
 							"type": "object",
 							"properties": map[string]any{
 								"app_code": map[string]any{"type": "string", "description": "应用 code 或 UUID"},
-								"app_role": map[string]any{"type": "string", "description": "透传给下游 X-User-Role 的值，默认 user"},
+								"app_role": map[string]any{"type": "string", "description": "注入 OIDC app_role 的应用内角色，默认 user"},
 							},
 							"required": []string{"app_code"},
 						},

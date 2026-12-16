@@ -14,12 +14,12 @@ import (
 
 	"vouch/internal/model"
 	"vouch/internal/service"
+	"vouch/internal/version"
 )
 
 const (
 	defaultProtocolVersion = "2025-03-26"
 	serverName             = "vouch"
-	serverVersion          = "1.1.0"
 	mcpUserAgent           = "vouch-mcp"
 )
 
@@ -343,7 +343,7 @@ func (s *Server) handleMessage(ctx context.Context, authCtx *model.MCPAuthContex
 				},
 				"serverInfo": map[string]string{
 					"name":    serverName,
-					"version": serverVersion,
+					"version": version.Version,
 				},
 				"instructions": fmt.Sprintf("Vouch 统一认证中心 MCP 服务（当前认证身份: %s，生效权限角色: %s）。支持安全异常分析、账号管理与应用权限管理；所有操作均按角色鉴权并写入审计日志。", actorName, authCtx.EffectiveRole),
 			},

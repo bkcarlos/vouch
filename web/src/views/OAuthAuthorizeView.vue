@@ -23,9 +23,9 @@ const qStr = (key: string) => {
 const isOIDC = computed(() => info.value?.client_type === 'oidc')
 
 const roleDescriptions: Record<string, string> = {
-  auditor: '只读异常分析与审计查询（7 个工具）',
-  operator: '异常分析 + 踢出会话 / 禁用普通用户 / 调整业务应用权限（12 个工具）',
-  admin: '全部 MCP 管理能力（17 个工具，含创建/删除用户与管理应用）',
+  auditor: '只读异常分析、审计与 OIDC 端点查询（9 个工具）',
+  operator: '异常分析 + 踢出会话 / 禁用普通用户 / 调整业务应用权限（15 个工具）',
+  admin: '全部 MCP 管理能力（26 个工具，含用户/角色/应用管理、OIDC 密钥与签名轮换）',
 }
 
 onMounted(async () => {

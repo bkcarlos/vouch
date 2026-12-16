@@ -681,10 +681,11 @@ const authMethodShort: Record<string, string> = {
               </label>
               <label class="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
                 <input
-                  v-model="form.oidc_require_pkce"
                   type="checkbox"
+                  :checked="form.oidc_auth_method === 'none' || form.oidc_require_pkce"
                   :disabled="form.oidc_auth_method === 'none'"
                   class="rounded text-indigo-600"
+                  @change="form.oidc_require_pkce = ($event.target as HTMLInputElement).checked"
                 />
                 强制 PKCE (S256)
               </label>

@@ -34,7 +34,7 @@ func TestRouterHealthAndEmbeddedSPA(t *testing.T) {
 	}
 	router := NewRouter(h, distFS, logger)
 
-	t.Run("healthz returns 200 and X-Request-Id header", func(t *testing.T) {
+	t.Run("healthz returns 200, version metadata, and X-Request-Id header", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 		rr := httptest.NewRecorder()
 		router.ServeHTTP(rr, req)
@@ -43,6 +43,15 @@ func TestRouterHealthAndEmbeddedSPA(t *testing.T) {
 		}
 		if rr.Header().Get("X-Request-Id") == "" {
 			t.Fatalf("expected X-Request-Id header from goparts/middleware")
+		}
+		var body struct {
+			Data map[string]string `json:"data"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+			t.Fatalf("invalid healthz JSON: %v", err)
+		}
+		if body.Data["status"] != "ok" || body.Data["version"] == "" || body.Data["commit"] == "" {
+			t.Fatalf("unexpected healthz payload: %+v", body.Data)
 		}
 	})
 

@@ -405,7 +405,7 @@ const modeLabel: Record<string, string> = {
         >
           <div class="font-medium">系统内置角色权限说明</div>
           <p class="text-indigo-700/90">
-            拥有 <span class="font-mono font-semibold">{{ editingRole.code }}</span> 角色的成员自动获得 Vouch 管理后台、MCP 管理员以及所有已启用应用（含未来新增应用）的访问权限，无需逐个勾选应用；如需对单个应用覆写透传角色，可在「权限授权」中单独配置。
+            拥有 <span class="font-mono font-semibold">{{ editingRole.code }}</span> 角色的成员自动获得 Vouch 管理后台、MCP 管理员以及所有已启用应用（含未来新增应用）的访问权限，无需逐个勾选应用；如需对单个应用覆写应用内角色（app_role），可在「权限授权」中单独配置。
           </p>
         </div>
 
@@ -440,7 +440,7 @@ const modeLabel: Record<string, string> = {
             <input
               v-model="appSearch"
               type="search"
-              placeholder="按应用名 / code / 域名快速筛选..."
+              placeholder="按应用名 / code / Client ID / 入口 URL 快速筛选..."
               class="flex-1 min-w-[180px] rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
             />
             <label class="flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer whitespace-nowrap">

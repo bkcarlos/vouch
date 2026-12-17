@@ -169,14 +169,67 @@ func TestOIDCStandardEndpoints(t *testing.T) {
 		}
 	})
 
-	t.Run("CORS preflight on token and userinfo returns 204", func(t *testing.T) {
-		for _, path := range []string{"/oauth/token", "/oauth/userinfo", "/oauth/revoke"} {
+	t.Run("CORS preflight on token, userinfo, revoke, register, and protected-resource returns 204", func(t *testing.T) {
+		for _, path := range []string{
+			"/oauth/token",
+			"/oauth/userinfo",
+			"/oauth/revoke",
+			"/oauth/register",
+			"/.well-known/oauth-protected-resource",
+			"/.well-known/oauth-protected-resource/mcp",
+			"/oauth/resource-metadata/agent",
+		} {
 			req := httptest.NewRequest(http.MethodOptions, path, nil)
 			rr := httptest.NewRecorder()
 			router.ServeHTTP(rr, req)
 			if rr.Code != http.StatusNoContent {
 				t.Fatalf("OPTIONS %s = %d, want 204", path, rr.Code)
 			}
+			if rr.Header().Get("Access-Control-Allow-Origin") != "*" {
+				t.Fatalf("OPTIONS %s missing CORS header", path)
+			}
+		}
+	})
+
+	t.Run("protected-resource metadata returns RFC 9728 JSON for built-in MCP", func(t *testing.T) {
+		for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d, want 200", path, rr.Code)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(rr.Body.Bytes(), &doc); err != nil {
+				t.Fatalf("invalid JSON on %s: %v", path, err)
+			}
+			if doc["resource"] != "https://auth.yourdomain.com/mcp" || doc["resource_name"] != "Vouch MCP" {
+				t.Fatalf("unexpected protected resource metadata on %s: %+v", path, doc)
+			}
+		}
+	})
+
+	t.Run("external app protected-resource metadata returns 404 when unregistered", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/oauth/resource-metadata/nonexistent", nil)
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("GET /oauth/resource-metadata/nonexistent = %d, want 404", rr.Code)
+		}
+	})
+
+	t.Run("token endpoint rejects multiple distinct RFC 8707 resource indicators with invalid_target", func(t *testing.T) {
+		form := url.Values{
+			"grant_type": {"authorization_code"},
+			"code":       {"vcode_x"},
+			"resource":   {"https://agent.yourdomain.com/mcp", "https://tools.yourdomain.com/mcp"},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "invalid_target") {
+			t.Fatalf("got %d %s, want 400 invalid_target", rr.Code, rr.Body.String())
 		}
 	})
 

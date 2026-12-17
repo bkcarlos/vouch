@@ -48,6 +48,11 @@ const defaultForm = () => ({
   enabled: true,
   sort_order: 100,
 
+  enable_resource: false,
+  resource_uri: '',
+  resource_scopes_text: '',
+  resource_skip_consent: true,
+
   enable_oidc: true,
   oidc_client_id: '',
   oidc_auth_method: 'client_secret_basic' as 'client_secret_basic' | 'client_secret_post' | 'none',
@@ -135,6 +140,36 @@ function splitLines(text: string): string[] {
     .filter(Boolean)
 }
 
+function splitScopes(text: string): string[] {
+  return text
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function buildResourceMetadataJSON(app: { code: string; name: string; resource_uri: string; resource_scopes?: string[] }): string {
+  const issuer = oidcInfo.value?.issuer || window.location.origin
+  const scopes = app.resource_scopes && app.resource_scopes.length > 0
+    ? app.resource_scopes
+    : ['openid', 'profile', 'email', 'roles']
+  return JSON.stringify(
+    {
+      resource: app.resource_uri.trim().replace(/\/+$/, ''),
+      authorization_servers: [issuer],
+      bearer_methods_supported: ['header'],
+      scopes_supported: scopes,
+      resource_name: app.name || app.code,
+    },
+    null,
+    2,
+  )
+}
+
+function resourceMetadataProxyURL(code: string): string {
+  const issuer = oidcInfo.value?.issuer || window.location.origin
+  return `${issuer}/oauth/resource-metadata/${encodeURIComponent(code)}`
+}
+
 function toggleScope(scope: string) {
   const idx = form.value.oidc_allowed_scopes.indexOf(scope)
   if (idx >= 0) {
@@ -165,6 +200,11 @@ function openEdit(a: AppItem) {
     show_in_portal: a.show_in_portal,
     enabled: a.enabled,
     sort_order: a.sort_order,
+
+    enable_resource: Boolean(a.resource_uri),
+    resource_uri: a.resource_uri || '',
+    resource_scopes_text: (a.resource_scopes || []).join(' '),
+    resource_skip_consent: a.resource_skip_consent ?? true,
 
     enable_oidc: Boolean(oidc),
     oidc_client_id: oidc?.client_id || '',
@@ -212,6 +252,9 @@ async function submitForm() {
       show_in_portal: form.value.show_in_portal,
       enabled: form.value.enabled,
       sort_order: Number(form.value.sort_order) || 100,
+      resource_uri: form.value.enable_resource ? form.value.resource_uri.trim() : '',
+      resource_scopes: form.value.enable_resource ? splitScopes(form.value.resource_scopes_text) : [],
+      resource_skip_consent: form.value.enable_resource ? form.value.resource_skip_consent : true,
       oidc: form.value.enable_oidc
         ? {
             enabled: true,
@@ -292,7 +335,7 @@ const authMethodShort: Record<string, string> = {
       <div>
         <h1 class="text-xl font-semibold text-slate-900">应用配置</h1>
         <p class="text-sm text-slate-500 mt-1">
-          管理接入 Vouch 的 OIDC 应用与权限策略，统一发放 RS256 ID Token 与角色声明
+          管理接入 Vouch 的 OIDC 应用、外部 MCP 资源服务器（RFC 9728 / 8707 / 9068）与权限策略
         </p>
       </div>
       <div class="flex items-center gap-2.5">
@@ -338,6 +381,7 @@ const authMethodShort: Record<string, string> = {
             { key: 'token', label: 'Token Endpoint', val: oidcInfo.token_endpoint },
             { key: 'userinfo', label: 'UserInfo Endpoint', val: oidcInfo.userinfo_endpoint },
             { key: 'jwks', label: 'JWKS URI', val: oidcInfo.jwks_uri },
+            { key: 'register', label: 'Dynamic Client Registration (RFC 7591)', val: oidcInfo.registration_endpoint },
             { key: 'logout', label: 'End Session Endpoint', val: oidcInfo.end_session_endpoint },
             { key: 'revoke', label: 'Revocation Endpoint', val: oidcInfo.revocation_endpoint },
           ]"
@@ -410,7 +454,7 @@ const authMethodShort: Record<string, string> = {
         <thead class="bg-slate-50 text-slate-600 border-b border-slate-200">
           <tr>
             <th class="px-4 py-3 font-medium">应用名称 / Code</th>
-            <th class="px-4 py-3 font-medium">OIDC 接入配置</th>
+            <th class="px-4 py-3 font-medium">OIDC / MCP 资源配置</th>
             <th class="px-4 py-3 font-medium">访问策略</th>
             <th class="px-4 py-3 font-medium">状态</th>
             <th class="px-4 py-3 font-medium text-right">操作</th>
@@ -429,7 +473,7 @@ const authMethodShort: Record<string, string> = {
               <div class="text-xs font-mono text-slate-400">{{ a.code }}</div>
             </td>
 
-            <td class="px-4 py-3 align-top space-y-1">
+            <td class="px-4 py-3 align-top space-y-1.5">
               <template v-if="a.oidc">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="px-1.5 py-0.5 text-[11px] font-medium rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
@@ -465,7 +509,30 @@ const authMethodShort: Record<string, string> = {
                   <span v-if="a.oidc.redirect_uris.length > 1"> (+{{ a.oidc.redirect_uris.length - 1 }})</span>
                 </div>
               </template>
-              <span v-else class="text-xs text-slate-400">未开启 OIDC（内部权限 / 门户应用）</span>
+              <template v-if="a.resource_uri">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="px-1.5 py-0.5 text-[11px] font-medium rounded bg-teal-50 text-teal-700 border border-teal-200">
+                    MCP RS
+                  </span>
+                  <code class="text-xs font-mono text-slate-700 truncate max-w-xs" :title="a.resource_uri">
+                    {{ a.resource_uri }}
+                  </code>
+                  <span
+                    v-if="a.resource_skip_consent"
+                    class="px-1.5 py-0.5 text-[10px] rounded bg-sky-50 text-sky-700 border border-sky-200"
+                  >
+                    无感授权
+                  </span>
+                  <button
+                    type="button"
+                    class="text-[11px] text-teal-700 hover:underline cursor-pointer"
+                    @click="copyText('prm_' + a.id, buildResourceMetadataJSON(a))"
+                  >
+                    {{ copiedKey === 'prm_' + a.id ? '已复制 RFC 9728' : '复制 RFC 9728' }}
+                  </button>
+                </div>
+              </template>
+              <span v-if="!a.oidc && !a.resource_uri" class="text-xs text-slate-400">未开启 OIDC / MCP 资源（内部权限 / 门户应用）</span>
             </td>
 
             <td class="px-4 py-3 align-top">
@@ -722,6 +789,86 @@ const authMethodShort: Record<string, string> = {
                   min="300"
                   class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
                 />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- External MCP / OAuth 2.1 Resource Server Config -->
+        <div class="rounded-xl border border-teal-200/80 p-4 space-y-3.5 bg-teal-50/20">
+          <label class="flex items-center justify-between cursor-pointer">
+            <div>
+              <div class="text-sm font-semibold text-slate-900">外部 MCP / OAuth 2.1 资源服务器（RFC 9728 / 8707 / 9068）</div>
+              <div class="text-xs text-slate-500">
+                允许 Antigravity / Claude Code / Cursor 通过 DCR + PKCE 为该资源服务器换取 <code class="font-mono">aud</code> 绑定的 RS256 <code class="font-mono">at+jwt</code> 令牌
+              </div>
+            </div>
+            <input v-model="form.enable_resource" type="checkbox" class="h-4 w-4 rounded text-teal-600" />
+          </label>
+
+          <div v-if="form.enable_resource" class="space-y-3 pt-1">
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1">资源服务器规范 URI (Resource URI) *</label>
+              <input
+                v-model="form.resource_uri"
+                required
+                placeholder="https://agent.yourdomain.com/mcp"
+                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+              <p class="text-[11px] text-slate-400 mt-1">
+                与目标 MCP 服务 <code class="font-mono">/.well-known/oauth-protected-resource</code> 中的 <code class="font-mono">resource</code> 字段严格一致（仅支持 https:// 或本机 http://localhost）。
+              </p>
+            </div>
+
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1">
+                允许的 Scopes
+                <span class="font-normal text-slate-400">（可选，空格或逗号分隔；留空默认支持 openid profile email roles groups offline_access）</span>
+              </label>
+              <input
+                v-model="form.resource_scopes_text"
+                placeholder="openid profile email roles"
+                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono"
+              />
+            </div>
+
+            <label class="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+              <input v-model="form.resource_skip_consent" type="checkbox" class="rounded text-teal-600" />
+              跳过授权确认页（已登录 Vouch 时 MCP 客户端无感完成 OAuth 授权）
+            </label>
+
+            <div v-if="form.resource_uri.trim()" class="rounded-lg bg-white border border-teal-200/80 p-3 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] font-medium text-slate-600">RFC 9728 Protected Resource Metadata 模板</span>
+                <button
+                  type="button"
+                  class="text-[11px] text-teal-700 hover:underline cursor-pointer"
+                  @click="
+                    copyText(
+                      'form_prm',
+                      buildResourceMetadataJSON({
+                        code: form.code.trim() || 'app',
+                        name: form.name.trim() || form.code.trim(),
+                        resource_uri: form.resource_uri,
+                        resource_scopes: splitScopes(form.resource_scopes_text),
+                      }),
+                    )
+                  "
+                >
+                  {{ copiedKey === 'form_prm' ? '已复制 JSON' : '复制 JSON' }}
+                </button>
+              </div>
+              <pre class="text-[11px] font-mono text-slate-700 bg-slate-50 rounded p-2 overflow-x-auto">{{
+                buildResourceMetadataJSON({
+                  code: form.code.trim() || 'app',
+                  name: form.name.trim() || form.code.trim(),
+                  resource_uri: form.resource_uri,
+                  resource_scopes: splitScopes(form.resource_scopes_text),
+                })
+              }}</pre>
+              <div v-if="form.code.trim()" class="text-[11px] text-slate-500">
+                也可由目标网关直接反代至：
+                <code class="font-mono text-slate-700 break-all">{{ resourceMetadataProxyURL(form.code.trim()) }}</code>
               </div>
             </div>
           </div>

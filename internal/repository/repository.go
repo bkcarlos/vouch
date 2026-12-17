@@ -279,7 +279,9 @@ func (r *Repository) DeleteUser(ctx context.Context, id uuid.UUID) error {
 const appSelectCols = `
 	a.id, a.code, a.name, a.description,
 	a.access_mode, a.default_role, a.home_url, a.icon_url,
-	a.show_in_portal, a.enabled, a.sort_order, a.created_at, a.updated_at,
+	a.show_in_portal, a.enabled, a.sort_order,
+	a.resource_uri, a.resource_scopes, a.resource_skip_consent,
+	a.created_at, a.updated_at,
 	c.client_id, c.client_secret_prefix,
 	c.redirect_uris, c.post_logout_redirect_uris, c.allowed_scopes, c.grant_types,
 	c.token_endpoint_auth_method, c.require_pkce, c.skip_consent,
@@ -308,7 +310,9 @@ func scanApp(row pgx.Row) (*model.App, error) {
 	err := row.Scan(
 		&a.ID, &a.Code, &a.Name, &a.Description,
 		&a.AccessMode, &a.DefaultRole, &a.HomeURL, &a.IconURL,
-		&a.ShowInPortal, &a.Enabled, &a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
+		&a.ShowInPortal, &a.Enabled, &a.SortOrder,
+		&a.ResourceURI, &a.ResourceScopes, &a.ResourceSkipConsent,
+		&a.CreatedAt, &a.UpdatedAt,
 		&clientID, &secretPrefix,
 		&redirectURIs, &logoutURIs, &allowedScopes, &grantTypes,
 		&authMethod, &requirePKCE, &skipConsent,
@@ -316,6 +320,9 @@ func scanApp(row pgx.Row) (*model.App, error) {
 	)
 	if err != nil {
 		return nil, mapErr(err)
+	}
+	if a.ResourceScopes == nil {
+		a.ResourceScopes = []string{}
 	}
 	if clientID != nil && *clientID != "" {
 		if redirectURIs == nil {
@@ -396,32 +403,48 @@ func (r *Repository) GetAppByCode(ctx context.Context, code string) (*model.App,
 	return scanApp(row)
 }
 
+func (r *Repository) GetAppByResourceURI(ctx context.Context, resourceURI string) (*model.App, error) {
+	row := r.pool.QueryRow(ctx, `SELECT `+appSelectCols+appFromClause+` WHERE a.resource_uri = $1 AND a.resource_uri <> ''`, resourceURI)
+	return scanApp(row)
+}
+
 func (r *Repository) CreateApp(ctx context.Context, a *model.App) error {
+	if a.ResourceScopes == nil {
+		a.ResourceScopes = []string{}
+	}
 	query := `
 		INSERT INTO apps (code, name, description, access_mode, default_role,
-		                  home_url, icon_url, show_in_portal, enabled, sort_order)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		                  home_url, icon_url, show_in_portal, enabled, sort_order,
+		                  resource_uri, resource_scopes, resource_skip_consent)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id, created_at, updated_at`
 	err := r.pool.QueryRow(ctx, query,
 		a.Code, a.Name, a.Description,
 		a.AccessMode, a.DefaultRole, a.HomeURL, a.IconURL,
 		a.ShowInPortal, a.Enabled, a.SortOrder,
+		a.ResourceURI, a.ResourceScopes, a.ResourceSkipConsent,
 	).Scan(&a.ID, &a.CreatedAt, &a.UpdatedAt)
 	return mapErr(err)
 }
 
 func (r *Repository) UpdateApp(ctx context.Context, a *model.App) error {
+	if a.ResourceScopes == nil {
+		a.ResourceScopes = []string{}
+	}
 	query := `
 		UPDATE apps
 		SET code = $2, name = $3, description = $4,
 		    access_mode = $5, default_role = $6, home_url = $7, icon_url = $8,
-		    show_in_portal = $9, enabled = $10, sort_order = $11, updated_at = NOW()
+		    show_in_portal = $9, enabled = $10, sort_order = $11,
+		    resource_uri = $12, resource_scopes = $13, resource_skip_consent = $14,
+		    updated_at = NOW()
 		WHERE id = $1
 		RETURNING updated_at`
 	err := r.pool.QueryRow(ctx, query,
 		a.ID, a.Code, a.Name, a.Description,
 		a.AccessMode, a.DefaultRole, a.HomeURL, a.IconURL,
 		a.ShowInPortal, a.Enabled, a.SortOrder,
+		a.ResourceURI, a.ResourceScopes, a.ResourceSkipConsent,
 	).Scan(&a.UpdatedAt)
 	return mapErr(err)
 }
@@ -1460,19 +1483,19 @@ func (r *Repository) CreateOAuthRefreshToken(ctx context.Context, rt *model.OAut
 		authTime = time.Now()
 	}
 	return r.pool.QueryRow(ctx, `
-		INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, grant_id, max_role, scope, auth_time, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, grant_id, max_role, scope, auth_time, resource, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING id, created_at`,
-		rt.TokenHash, rt.ClientID, rt.UserID, rt.GrantID, rt.MaxRole, rt.Scope, authTime, rt.ExpiresAt,
+		rt.TokenHash, rt.ClientID, rt.UserID, rt.GrantID, rt.MaxRole, rt.Scope, authTime, rt.Resource, rt.ExpiresAt,
 	).Scan(&rt.ID, &rt.CreatedAt)
 }
 
-const oauthRefreshTokenColumns = `id, token_hash, client_id, user_id, grant_id, max_role, scope, auth_time, expires_at, revoked_at, created_at`
+const oauthRefreshTokenColumns = `id, token_hash, client_id, user_id, grant_id, max_role, scope, auth_time, resource, expires_at, revoked_at, created_at`
 
 func scanOAuthRefreshToken(row pgx.Row) (*model.OAuthRefreshToken, error) {
 	rt := &model.OAuthRefreshToken{}
 	err := row.Scan(
-		&rt.ID, &rt.TokenHash, &rt.ClientID, &rt.UserID, &rt.GrantID, &rt.MaxRole, &rt.Scope, &rt.AuthTime,
+		&rt.ID, &rt.TokenHash, &rt.ClientID, &rt.UserID, &rt.GrantID, &rt.MaxRole, &rt.Scope, &rt.AuthTime, &rt.Resource,
 		&rt.ExpiresAt, &rt.RevokedAt, &rt.CreatedAt,
 	)
 	if err != nil {

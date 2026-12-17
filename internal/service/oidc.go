@@ -97,6 +97,7 @@ type OIDCProviderInfo struct {
 	TokenEndpoint         string                  `json:"token_endpoint"`
 	UserInfoEndpoint      string                  `json:"userinfo_endpoint"`
 	JWKSURI               string                  `json:"jwks_uri"`
+	RegistrationEndpoint  string                  `json:"registration_endpoint"`
 	RevocationEndpoint    string                  `json:"revocation_endpoint"`
 	EndSessionEndpoint    string                  `json:"end_session_endpoint"`
 	ScopesSupported       []string                `json:"scopes_supported"`
@@ -350,12 +351,42 @@ func (s *Service) GetOIDCProviderInfo(ctx context.Context) (*OIDCProviderInfo, e
 		TokenEndpoint:         pub + "/oauth/token",
 		UserInfoEndpoint:      pub + "/oauth/userinfo",
 		JWKSURI:               pub + "/.well-known/jwks.json",
+		RegistrationEndpoint:  pub + "/oauth/register",
 		RevocationEndpoint:    pub + "/oauth/revoke",
 		EndSessionEndpoint:    pub + "/oauth/logout",
 		ScopesSupported:       append([]string(nil), standardOIDCScopes...),
 		SigningKeys:           meta,
 		KeyRotationSupported:  !s.hasConfiguredSigningKey() && s.repo != nil,
 	}, nil
+}
+
+// ResolveUserAppAccess checks whether a user is allowed to access a specific Vouch App
+// (enforcing enabled status, access_mode, direct grants, role grants, and super_admin).
+func (s *Service) ResolveUserAppAccess(ctx context.Context, user *model.User, app *model.App) (string, bool, error) {
+	if app == nil {
+		return "", true, nil
+	}
+	if !app.Enabled {
+		return "", false, nil
+	}
+	if user == nil || user.Status != model.UserStatusActive {
+		return "", false, nil
+	}
+	role, err := s.resolveUserRoleForApp(ctx, user, app)
+	if err != nil {
+		return "", false, err
+	}
+	if role == "" && app.AccessMode == model.AccessModePublic {
+		if app.DefaultRole != "" {
+			role = app.DefaultRole
+		} else {
+			role = "user"
+		}
+	}
+	if role == "" {
+		return "", false, nil
+	}
+	return role, true, nil
 }
 
 // ResolveUserOIDCAppAccess checks whether a user is allowed to log in to an OIDC client
@@ -367,29 +398,15 @@ func (s *Service) ResolveUserOIDCAppAccess(ctx context.Context, user *model.User
 	app, err := s.repo.GetAppByID(ctx, *client.AppID)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
-			// Linked app was deleted; treat as unbound/denied? Safer to deny if app_id set but missing.
 			return nil, "", false, nil
 		}
 		return nil, "", false, err
 	}
-	if !app.Enabled {
-		return app, "", false, nil
-	}
-	role, err := s.resolveUserRoleForApp(ctx, user, app)
+	role, allowed, err := s.ResolveUserAppAccess(ctx, user, app)
 	if err != nil {
 		return app, "", false, err
 	}
-	if role == "" && app.AccessMode == model.AccessModePublic {
-		if app.DefaultRole != "" {
-			role = app.DefaultRole
-		} else {
-			role = "user"
-		}
-	}
-	if role == "" {
-		return app, "", false, nil
-	}
-	return app, role, true, nil
+	return app, role, allowed, nil
 }
 
 func resolveGrantedOIDCScopes(requestedScope string, allowedScopes []string) ([]string, error) {
@@ -508,9 +525,65 @@ func buildOIDCUserClaims(user *model.User, scopeStr string, app *model.App, appR
 	return claims
 }
 
+// buildAccessTokenClaims builds RFC 9068 `at+jwt` JWT Access Token claims for OIDC clients and external MCP Resource Servers.
+func buildAccessTokenClaims(
+	issuer, clientID, resource, scopeStr, jti string,
+	user *model.User,
+	app *model.App,
+	appRole string,
+	now, authTime time.Time,
+	accessTTL time.Duration,
+	emailVerified, isExternalMCPResource bool,
+) map[string]any {
+	aud := clientID
+	if resource != "" {
+		aud = resource
+	}
+	claims := map[string]any{
+		"iss":       issuer,
+		"sub":       user.ID.String(),
+		"aud":       aud,
+		"client_id": clientID,
+		"jti":       jti,
+		"iat":       now.Unix(),
+		"exp":       now.Add(accessTTL).Unix(),
+		"auth_time": authTime.Unix(),
+		"scope":     scopeStr,
+	}
+	if hasScope(scopeStr, "profile") || isExternalMCPResource {
+		claims["preferred_username"] = user.Username
+		name := strings.TrimSpace(user.DisplayName)
+		if name == "" {
+			name = user.Username
+		}
+		claims["name"] = name
+	}
+	if hasScope(scopeStr, "email") && strings.TrimSpace(user.Email) != "" {
+		claims["email"] = user.Email
+		claims["email_verified"] = emailVerified
+	}
+	if hasScope(scopeStr, "roles") || hasScope(scopeStr, "groups") || isExternalMCPResource {
+		roleCodes := make([]string, 0, len(user.Roles))
+		for _, r := range user.Roles {
+			roleCodes = append(roleCodes, r.Code)
+		}
+		claims["roles"] = roleCodes
+		claims["groups"] = roleCodes
+	}
+	if app != nil {
+		claims["app_code"] = app.Code
+		if appRole != "" {
+			claims["app_role"] = appRole
+		}
+	}
+	return claims
+}
+
 func (s *Service) mintOIDCTokenSet(
 	ctx context.Context,
 	client *model.OAuthClient,
+	targetApp *model.App,
+	resource string,
 	userID uuid.UUID,
 	scopeStr, refreshScope, nonce string,
 	authTime time.Time,
@@ -525,7 +598,17 @@ func (s *Service) mintOIDCTokenSet(
 		return nil, fmt.Errorf("%w: user is disabled", ErrOAuthInvalidGrant)
 	}
 
-	app, appRole, allowed, err := s.ResolveUserOIDCAppAccess(ctx, user, client)
+	var (
+		app     *model.App
+		appRole string
+		allowed bool
+	)
+	if targetApp != nil {
+		app = targetApp
+		appRole, allowed, err = s.ResolveUserAppAccess(ctx, user, targetApp)
+	} else {
+		app, appRole, allowed, err = s.ResolveUserOIDCAppAccess(ctx, user, client)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -543,48 +626,39 @@ func (s *Service) mintOIDCTokenSet(
 		authTime = now
 	}
 
+	isExternalMCPResource := client.ClientType == model.OAuthClientTypeMCP && resource != ""
+
 	accessTTL := time.Duration(client.AccessTokenTTLSeconds) * time.Second
+	idTTL := time.Duration(client.IDTokenTTLSeconds) * time.Second
+	refreshTTL := time.Duration(client.RefreshTokenTTLSeconds) * time.Second
+	if isExternalMCPResource && app != nil && app.OIDC != nil {
+		if app.OIDC.AccessTokenTTLSeconds > 0 {
+			accessTTL = time.Duration(app.OIDC.AccessTokenTTLSeconds) * time.Second
+		}
+		if app.OIDC.IDTokenTTLSeconds > 0 {
+			idTTL = time.Duration(app.OIDC.IDTokenTTLSeconds) * time.Second
+		}
+		if app.OIDC.RefreshTokenTTLSeconds > 0 {
+			refreshTTL = time.Duration(app.OIDC.RefreshTokenTTLSeconds) * time.Second
+		}
+	}
 	if accessTTL <= 0 {
 		accessTTL = time.Duration(defaultOIDCAccessTokenTTL) * time.Second
 	}
-	idTTL := time.Duration(client.IDTokenTTLSeconds) * time.Second
 	if idTTL <= 0 {
 		idTTL = time.Duration(defaultOIDCIDTokenTTL) * time.Second
 	}
-	refreshTTL := time.Duration(client.RefreshTokenTTLSeconds) * time.Second
 	if refreshTTL <= 0 {
 		refreshTTL = time.Duration(defaultOIDCRefreshTokenTTL) * time.Second
 	}
 
-	// Build RS256-signed JWT access_token and persist its hash for instant revocation & UserInfo verification.
+	// Build RS256-signed RFC 9068 `at+jwt` access_token and persist its hash for instant revocation & UserInfo verification.
 	jti := uuid.NewString()
-	accessClaims := map[string]any{
-		"iss":       s.cfg.PublicURL,
-		"sub":       user.ID.String(),
-		"aud":       client.ClientID,
-		"client_id": client.ClientID,
-		"jti":       jti,
-		"iat":       now.Unix(),
-		"exp":       now.Add(accessTTL).Unix(),
-		"scope":     scopeStr,
-	}
-	if hasScope(scopeStr, "profile") {
-		accessClaims["preferred_username"] = user.Username
-	}
-	if hasScope(scopeStr, "roles") || hasScope(scopeStr, "groups") {
-		roleCodes := make([]string, 0, len(user.Roles))
-		for _, r := range user.Roles {
-			roleCodes = append(roleCodes, r.Code)
-		}
-		accessClaims["roles"] = roleCodes
-		accessClaims["groups"] = roleCodes
-	}
-	if app != nil {
-		accessClaims["app_code"] = app.Code
-		if appRole != "" {
-			accessClaims["app_role"] = appRole
-		}
-	}
+	accessClaims := buildAccessTokenClaims(
+		s.cfg.PublicURL, client.ClientID, resource, scopeStr, jti,
+		user, app, appRole, now, authTime, accessTTL,
+		s.emailVerified(), isExternalMCPResource,
+	)
 
 	// RFC 9068: typ "at+jwt" prevents access tokens from being mistaken for ID Tokens.
 	rawAccessToken, err := security.SignJWTWithType(kp, security.JWTTypeAccessToken, accessClaims)
@@ -598,6 +672,7 @@ func (s *Service) mintOIDCTokenSet(
 		UserID:    user.ID,
 		GrantID:   &grantID,
 		Scope:     scopeStr,
+		Resource:  resource,
 		ExpiresAt: now.Add(accessTTL),
 	}
 	if err := s.repo.CreateOIDCAccessToken(ctx, atRec); err != nil {
@@ -625,13 +700,16 @@ func (s *Service) mintOIDCTokenSet(
 		}
 	}
 
-	// Issue rotating refresh_token when offline_access scope is granted and client supports refresh_token.
+	// Issue rotating refresh_token:
+	// - Traditional OIDC clients require `offline_access` scope + `refresh_token` grant type.
+	// - External MCP DCR clients always receive a rotating refresh_token (when refresh_token grant is enabled)
+	//   so IDE/CLI MCP clients stay seamlessly authenticated without frequent browser re-logins.
 	var rawRefresh string
 	// The rotated refresh token keeps the originally granted scope (RFC 6749 Section 6).
 	if refreshScope == "" {
 		refreshScope = scopeStr
 	}
-	if hasScope(refreshScope, "offline_access") && hasGrantType(client, "refresh_token") {
+	if hasGrantType(client, "refresh_token") && (hasScope(refreshScope, "offline_access") || isExternalMCPResource) {
 		rawRefresh, err = security.GeneratePrefixedToken("vrt_", 24)
 		if err != nil {
 			return nil, err
@@ -644,6 +722,7 @@ func (s *Service) mintOIDCTokenSet(
 			MaxRole:   appRole,
 			Scope:     refreshScope,
 			AuthTime:  authTime,
+			Resource:  resource,
 			ExpiresAt: now.Add(refreshTTL),
 		}
 		if err := s.repo.CreateOAuthRefreshToken(ctx, rtRec); err != nil {
@@ -651,12 +730,24 @@ func (s *Service) mintOIDCTokenSet(
 		}
 	}
 
-	s.recordAudit(ctx, &user.ID, user.Username, "oidc.token_issue", "oauth_client", client.ClientID, ip, ua, map[string]any{
+	appCode := client.AppCode
+	if app != nil {
+		appCode = app.Code
+	}
+	auditAction := "oidc.token_issue"
+	auditMeta := map[string]any{
 		"client_name": client.ClientName,
 		"scope":       scopeStr,
-		"app_code":    client.AppCode,
+		"app_code":    appCode,
 		"app_role":    appRole,
-	})
+	}
+	if resource != "" {
+		auditMeta["resource"] = resource
+	}
+	if isExternalMCPResource {
+		auditAction = "oauth.resource_token_issue"
+	}
+	s.recordAudit(ctx, &user.ID, user.Username, auditAction, "oauth_client", client.ClientID, ip, ua, auditMeta)
 
 	return &OAuthTokenResponse{
 		AccessToken:  rawAccessToken,
@@ -679,16 +770,19 @@ func (s *Service) GetOIDCUserInfo(ctx context.Context, rawAccessToken string) (m
 	if err != nil {
 		return nil, err
 	}
-	claims, err := security.VerifyJWT(rawAccessToken, pubKeys, false)
+	claims, typ, err := security.VerifyJWTWithType(rawAccessToken, pubKeys, false)
 	if errors.Is(err, security.ErrUnknownSigningKey) {
 		// Retry once after refreshing keys from DB in case another replica rotated keys.
 		_, pubKeys, _, _, err = s.loadOIDCKeys(ctx, true)
 		if err != nil {
 			return nil, err
 		}
-		claims, err = security.VerifyJWT(rawAccessToken, pubKeys, false)
+		claims, typ, err = security.VerifyJWTWithType(rawAccessToken, pubKeys, false)
 	}
 	if err != nil {
+		return nil, ErrOIDCInvalidToken
+	}
+	if typ != security.JWTTypeAccessToken {
 		return nil, ErrOIDCInvalidToken
 	}
 	if iss, _ := claims["iss"].(string); iss != s.cfg.PublicURL {
@@ -721,7 +815,23 @@ func (s *Service) GetOIDCUserInfo(ctx context.Context, rawAccessToken string) (m
 		return nil, ErrOIDCInvalidToken
 	}
 
-	app, appRole, allowed, err := s.ResolveUserOIDCAppAccess(ctx, &twu.User, client)
+	var (
+		app     *model.App
+		appRole string
+		allowed bool
+	)
+	if twu.Token.Resource != "" {
+		app, err = s.repo.GetAppByResourceURI(ctx, twu.Token.Resource)
+		if err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				return nil, ErrOIDCInvalidToken
+			}
+			return nil, err
+		}
+		appRole, allowed, err = s.ResolveUserAppAccess(ctx, &twu.User, app)
+	} else {
+		app, appRole, allowed, err = s.ResolveUserOIDCAppAccess(ctx, &twu.User, client)
+	}
 	if err != nil {
 		return nil, err
 	}

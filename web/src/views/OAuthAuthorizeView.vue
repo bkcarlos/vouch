@@ -21,6 +21,8 @@ const qStr = (key: string) => {
 }
 
 const isOIDC = computed(() => info.value?.client_type === 'oidc')
+const isMCPResource = computed(() => info.value?.client_type === 'mcp_resource')
+const isAppScoped = computed(() => isOIDC.value || isMCPResource.value)
 
 const roleDescriptions: Record<string, string> = {
   auditor: '只读异常分析、审计与 OIDC 端点查询（9 个工具）',
@@ -51,8 +53,12 @@ onMounted(async () => {
     info.value = res.data
     selectedRole.value = res.data.suggested_role || res.data.granted_role
 
-    // Auto-approve trusted OIDC clients with skip_consent enabled if navigated client-side.
-    if (res.data.client_type === 'oidc' && res.data.has_access && res.data.skip_consent) {
+    // Auto-approve trusted OIDC apps or external MCP resource servers with skip_consent enabled.
+    if (
+      (res.data.client_type === 'oidc' || res.data.client_type === 'mcp_resource') &&
+      res.data.has_access &&
+      res.data.skip_consent
+    ) {
       await decide(true)
       return
     }
@@ -69,7 +75,7 @@ async function decide(approve: boolean) {
   try {
     const res = await api.oauthConsentDecision({
       approve,
-      role: isOIDC.value ? undefined : selectedRole.value,
+      role: isAppScoped.value ? undefined : selectedRole.value,
       client_id: qStr('client_id'),
       redirect_uri: qStr('redirect_uri'),
       response_type: qStr('response_type'),
@@ -103,7 +109,7 @@ async function switchAccount() {
           <VouchLogo :size="48" />
         </div>
         <h1 class="text-xl font-semibold text-slate-900">
-          {{ isOIDC ? '授权应用使用 Vouch 登录' : '授权 MCP 客户端访问' }}
+          {{ isOIDC ? '授权应用使用 Vouch 登录' : isMCPResource ? '授权 MCP 客户端访问服务' : '授权 MCP 客户端访问' }}
         </h1>
         <p class="text-sm text-slate-500 mt-1">Vouch 统一身份认证中心</p>
       </div>
@@ -132,18 +138,29 @@ async function switchAccount() {
             <div class="flex items-center justify-between gap-3">
               <span class="text-slate-500 shrink-0">{{ isOIDC ? '目标应用' : '请求客户端' }}</span>
               <span class="font-semibold text-slate-900 truncate">
-                {{ info.app?.name || info.client.client_name }}
+                {{ isOIDC ? info.app?.name || info.client.client_name : info.client.client_name }}
                 <code v-if="isOIDC && info.app" class="text-xs font-normal font-mono text-slate-500">({{ info.app.code }})</code>
               </span>
+            </div>
+            <div v-if="isMCPResource && info.app" class="flex items-center justify-between gap-3">
+              <span class="text-slate-500 shrink-0">目标 MCP 服务</span>
+              <span class="font-semibold text-slate-900 truncate">
+                {{ info.app.name }}
+                <code class="text-xs font-normal font-mono text-slate-500">({{ info.app.code }})</code>
+              </span>
+            </div>
+            <div v-if="isMCPResource && info.resource_uri" class="flex items-center justify-between gap-3">
+              <span class="text-slate-500 shrink-0">资源地址</span>
+              <span class="font-mono text-xs text-slate-600 truncate" :title="info.resource_uri">{{ info.resource_uri }}</span>
             </div>
             <div class="flex items-center justify-between gap-3">
               <span class="text-slate-500 shrink-0">当前登录账号</span>
               <span class="font-mono text-slate-900">{{ info.user.username }}</span>
             </div>
 
-            <!-- OIDC App Role -->
-            <div v-if="isOIDC && info.app" class="flex items-center justify-between gap-3">
-              <span class="text-slate-500 shrink-0">应用内权限角色</span>
+            <!-- OIDC / External MCP Resource App Role -->
+            <div v-if="isAppScoped && info.app" class="flex items-center justify-between gap-3">
+              <span class="text-slate-500 shrink-0">{{ isMCPResource ? '服务内权限角色' : '应用内权限角色' }}</span>
               <span
                 class="px-2 py-0.5 text-xs font-mono rounded-full border"
                 :class="info.has_access
@@ -154,8 +171,8 @@ async function switchAccount() {
               </span>
             </div>
 
-            <!-- MCP Role -->
-            <div v-if="!isOIDC" class="flex items-center justify-between gap-3">
+            <!-- Built-in MCP Role -->
+            <div v-if="!isAppScoped" class="flex items-center justify-between gap-3">
               <span class="text-slate-500 shrink-0">本账号 MCP 权限</span>
               <span
                 class="px-2 py-0.5 text-xs font-mono rounded-full border"
@@ -168,13 +185,13 @@ async function switchAccount() {
             </div>
           </div>
 
-          <!-- No Permission View (both OIDC & MCP) -->
+          <!-- No Permission View (OIDC / External MCP Resource / Built-in MCP) -->
           <div v-if="!info.has_access" class="space-y-4">
             <div class="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-3">
-              <template v-if="isOIDC">
+              <template v-if="isAppScoped">
                 当前账号尚未获得
                 <strong class="font-semibold">{{ info.app?.name || info.client.client_name }}</strong>
-                的访问权限，无法继续登录。请联系管理员在「权限授权」或「角色管理」中为您开通权限，或切换其他账号。
+                的访问权限，无法继续授权。请联系管理员在「权限授权」或「角色管理」中为您开通权限，或切换其他账号。
               </template>
               <template v-else>
                 当前账号尚未获得 <code class="font-mono">vouch-mcp</code> 调用权限，无法批准此客户端授权。请联系管理员授权，或切换有权限的账号。
@@ -198,10 +215,12 @@ async function switchAccount() {
             </div>
           </div>
 
-          <!-- OIDC Scope Consent -->
-          <div v-else-if="isOIDC" class="space-y-4">
+          <!-- OIDC & External MCP Resource Scope Consent -->
+          <div v-else-if="isAppScoped" class="space-y-4">
             <div v-if="info.scopes && info.scopes.length > 0">
-              <div class="text-sm font-medium text-slate-700 mb-2">该应用请求获取以下信息与权限</div>
+              <div class="text-sm font-medium text-slate-700 mb-2">
+                {{ isMCPResource ? '该 MCP 客户端请求获取以下身份与权限声明' : '该应用请求获取以下信息与权限' }}
+              </div>
               <ul class="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
                 <li v-for="sc in info.scopes" :key="sc.name" class="px-3.5 py-2.5 flex items-start gap-2.5">
                   <span class="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-indigo-50 text-indigo-600 text-xs">
@@ -219,7 +238,12 @@ async function switchAccount() {
             </div>
 
             <p class="text-xs text-slate-400">
-              同意授权后，您将作为 <strong>{{ info.user.display_name || info.user.username }}</strong> 登录目标应用。
+              <template v-if="isMCPResource">
+                同意授权后，<strong>{{ info.client.client_name }}</strong> 将以 <strong>{{ info.user.display_name || info.user.username }}</strong>（角色 <code class="font-mono">{{ info.app_role || 'user' }}</code>）的身份访问 <strong>{{ info.app?.name }}</strong>。
+              </template>
+              <template v-else>
+                同意授权后，您将作为 <strong>{{ info.user.display_name || info.user.username }}</strong> 登录目标应用。
+              </template>
             </p>
 
             <div class="flex gap-2.5 pt-1">
@@ -237,7 +261,7 @@ async function switchAccount() {
                 class="flex-1 py-2.5 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-sm font-medium cursor-pointer"
                 @click="decide(true)"
               >
-                {{ submitting ? '授权中...' : '允许登录' }}
+                {{ submitting ? '授权中...' : isMCPResource ? '允许授权' : '允许登录' }}
               </button>
             </div>
 

@@ -114,9 +114,18 @@ func TestMCPHTTPAuthAndProtocol(t *testing.T) {
 			"refresh_token_ttl_seconds",
 			"icon_url",
 			"sort_order",
+			"resource_uri",
+			"resource_scopes",
+			"resource_skip_consent",
 		} {
 			if _, ok := updateProps[field]; !ok {
 				t.Fatalf("expected update_app inputSchema to include %q", field)
+			}
+		}
+		createProps := toolNames["create_app"]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		for _, field := range []string{"resource_uri", "resource_scopes", "resource_skip_consent"} {
+			if _, ok := createProps[field]; !ok {
+				t.Fatalf("expected create_app inputSchema to include %q", field)
 			}
 		}
 

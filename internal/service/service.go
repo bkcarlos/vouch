@@ -664,17 +664,20 @@ type AppOIDCInput struct {
 }
 
 type AppInput struct {
-	Code         string
-	Name         string
-	Description  string
-	AccessMode   string
-	DefaultRole  string
-	HomeURL      string
-	IconURL      string
-	ShowInPortal bool
-	Enabled      bool
-	SortOrder    int
-	OIDC         *AppOIDCInput
+	Code                string
+	Name                string
+	Description         string
+	AccessMode          string
+	DefaultRole         string
+	HomeURL             string
+	IconURL             string
+	ShowInPortal        bool
+	Enabled             bool
+	SortOrder           int
+	ResourceURI         string
+	ResourceScopes      []string
+	ResourceSkipConsent bool
+	OIDC                *AppOIDCInput
 }
 
 func normalizeAppInput(in *AppInput) error {
@@ -684,6 +687,7 @@ func normalizeAppInput(in *AppInput) error {
 	in.DefaultRole = strings.TrimSpace(in.DefaultRole)
 	in.HomeURL = strings.TrimSpace(in.HomeURL)
 	in.IconURL = strings.TrimSpace(in.IconURL)
+	in.ResourceURI = strings.TrimSpace(in.ResourceURI)
 
 	if !appCodeRe.MatchString(in.Code) {
 		return validationErr("应用标识 code 须为 2-64 位字母、数字或 ._-")
@@ -700,10 +704,37 @@ func normalizeAppInput(in *AppInput) error {
 	if in.DefaultRole == "" {
 		in.DefaultRole = "user"
 	}
+	if in.ResourceURI != "" {
+		if strings.EqualFold(in.Code, model.MCPAppCode) {
+			return validationErr("内置应用 vouch-mcp 无需配置外部资源 URI")
+		}
+		canonical, err := CanonicalizeResourceURI(in.ResourceURI)
+		if err != nil {
+			return validationErr("无效的外部资源 URI (resource_uri): %v", err)
+		}
+		in.ResourceURI = canonical
+		scopes, err := normalizeResourceScopes(in.ResourceScopes)
+		if err != nil {
+			return err
+		}
+		in.ResourceScopes = scopes
+	} else {
+		in.ResourceScopes = []string{}
+	}
 	if in.OIDC != nil && in.OIDC.Enabled {
 		if err := normalizeAppOIDCInput(in.Code, in.OIDC); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (s *Service) validateAppResourceNotBuiltin(resourceURI string) error {
+	if resourceURI == "" {
+		return nil
+	}
+	if builtin := s.BuiltinMCPResourceURI(); builtin != "" && resourceURI == builtin {
+		return validationErr("外部资源 URI 不能与内置 vouch-mcp 地址 (%s) 冲突", builtin)
 	}
 	return nil
 }
@@ -716,17 +747,23 @@ func (s *Service) AdminCreateApp(ctx context.Context, actor *model.User, in AppI
 	if err := normalizeAppInput(&in); err != nil {
 		return nil, err
 	}
+	if err := s.validateAppResourceNotBuiltin(in.ResourceURI); err != nil {
+		return nil, err
+	}
 	a := &model.App{
-		Code:         in.Code,
-		Name:         in.Name,
-		Description:  in.Description,
-		AccessMode:   in.AccessMode,
-		DefaultRole:  in.DefaultRole,
-		HomeURL:      in.HomeURL,
-		IconURL:      in.IconURL,
-		ShowInPortal: in.ShowInPortal,
-		Enabled:      in.Enabled,
-		SortOrder:    in.SortOrder,
+		Code:                in.Code,
+		Name:                in.Name,
+		Description:         in.Description,
+		AccessMode:          in.AccessMode,
+		DefaultRole:         in.DefaultRole,
+		HomeURL:             in.HomeURL,
+		IconURL:             in.IconURL,
+		ShowInPortal:        in.ShowInPortal,
+		Enabled:             in.Enabled,
+		SortOrder:           in.SortOrder,
+		ResourceURI:         in.ResourceURI,
+		ResourceScopes:      in.ResourceScopes,
+		ResourceSkipConsent: in.ResourceSkipConsent,
 	}
 	if err := s.repo.CreateApp(ctx, a); err != nil {
 		return nil, err
@@ -752,6 +789,7 @@ func (s *Service) AdminCreateApp(ctx context.Context, actor *model.User, in AppI
 	s.recordAudit(ctx, actorID, actorName, "app.create", "app", a.ID.String(), ip, ua, map[string]any{
 		"code":         a.Code,
 		"oidc_enabled": a.OIDC != nil,
+		"resource_uri": a.ResourceURI,
 	})
 	return a, nil
 }
@@ -772,6 +810,9 @@ func (s *Service) AdminUpdateApp(ctx context.Context, actor *model.User, id uuid
 	if err := normalizeAppInput(&in); err != nil {
 		return nil, err
 	}
+	if err := s.validateAppResourceNotBuiltin(in.ResourceURI); err != nil {
+		return nil, err
+	}
 	existing.Code = in.Code
 	existing.Name = in.Name
 	existing.Description = in.Description
@@ -782,6 +823,9 @@ func (s *Service) AdminUpdateApp(ctx context.Context, actor *model.User, id uuid
 	existing.ShowInPortal = in.ShowInPortal
 	existing.Enabled = in.Enabled
 	existing.SortOrder = in.SortOrder
+	existing.ResourceURI = in.ResourceURI
+	existing.ResourceScopes = in.ResourceScopes
+	existing.ResourceSkipConsent = in.ResourceSkipConsent
 
 	if err := s.repo.UpdateApp(ctx, existing); err != nil {
 		return nil, err
@@ -818,6 +862,7 @@ func (s *Service) AdminUpdateApp(ctx context.Context, actor *model.User, id uuid
 		"code":         existing.Code,
 		"enabled":      existing.Enabled,
 		"oidc_enabled": existing.OIDC != nil,
+		"resource_uri": existing.ResourceURI,
 	})
 	return existing, nil
 }

@@ -109,6 +109,9 @@ export interface AppItem {
   show_in_portal: boolean
   enabled: boolean
   sort_order: number
+  resource_uri: string
+  resource_scopes: string[]
+  resource_skip_consent: boolean
   oidc?: AppOIDCConfig
   oidc_client_secret?: string
   created_at: string
@@ -126,6 +129,9 @@ export interface AppPayload {
   show_in_portal: boolean
   enabled: boolean
   sort_order: number
+  resource_uri?: string
+  resource_scopes?: string[]
+  resource_skip_consent?: boolean
   oidc?: AppOIDCPayload
 }
 
@@ -188,7 +194,7 @@ export interface OIDCScopeInfo {
 }
 
 export interface OAuthConsentInfo {
-  client_type: 'mcp' | 'oidc'
+  client_type: 'mcp' | 'oidc' | 'mcp_resource'
   client: {
     client_id: string
     client_name: string
@@ -209,6 +215,7 @@ export interface OAuthConsentInfo {
     description: string
   }
   app_role?: string
+  resource_uri?: string
   scopes?: OIDCScopeInfo[]
 }
 
@@ -219,6 +226,7 @@ export interface OIDCProviderInfo {
   token_endpoint: string
   userinfo_endpoint: string
   jwks_uri: string
+  registration_endpoint: string
   revocation_endpoint: string
   end_session_endpoint: string
   scopes_supported: string[]

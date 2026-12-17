@@ -69,10 +69,10 @@ func (r *Repository) UpdateOIDCSigningKeyPrivatePEM(ctx context.Context, kid, pr
 
 func (r *Repository) CreateOIDCAccessToken(ctx context.Context, t *model.OIDCAccessToken) error {
 	return r.pool.QueryRow(ctx, `
-		INSERT INTO oidc_access_tokens (token_hash, client_id, user_id, grant_id, scope, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO oidc_access_tokens (token_hash, client_id, user_id, grant_id, scope, resource, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING id, created_at`,
-		t.TokenHash, t.ClientID, t.UserID, t.GrantID, t.Scope, t.ExpiresAt,
+		t.TokenHash, t.ClientID, t.UserID, t.GrantID, t.Scope, t.Resource, t.ExpiresAt,
 	).Scan(&t.ID, &t.CreatedAt)
 }
 
@@ -80,7 +80,7 @@ func (r *Repository) GetActiveOIDCAccessTokenWithUser(ctx context.Context, token
 	res := &model.OIDCAccessTokenWithUser{}
 	var rawRoles []byte
 	err := r.pool.QueryRow(ctx, `
-		SELECT t.id, t.token_hash, t.client_id, t.user_id, t.grant_id, t.scope, t.expires_at, t.created_at,
+		SELECT t.id, t.token_hash, t.client_id, t.user_id, t.grant_id, t.scope, t.resource, t.expires_at, t.created_at,
 		       u.id, u.username, u.email, u.display_name, u.status,
 		       `+userRolesSubquery+`,
 		       u.last_login_at, u.created_at, u.updated_at
@@ -88,7 +88,7 @@ func (r *Repository) GetActiveOIDCAccessTokenWithUser(ctx context.Context, token
 		JOIN users u ON u.id = t.user_id
 		WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND t.expires_at > NOW()`, tokenHash,
 	).Scan(
-		&res.Token.ID, &res.Token.TokenHash, &res.Token.ClientID, &res.Token.UserID, &res.Token.GrantID, &res.Token.Scope, &res.Token.ExpiresAt, &res.Token.CreatedAt,
+		&res.Token.ID, &res.Token.TokenHash, &res.Token.ClientID, &res.Token.UserID, &res.Token.GrantID, &res.Token.Scope, &res.Token.Resource, &res.Token.ExpiresAt, &res.Token.CreatedAt,
 		&res.User.ID, &res.User.Username, &res.User.Email, &res.User.DisplayName, &res.User.Status,
 		&rawRoles,
 		&res.User.LastLoginAt, &res.User.CreatedAt, &res.User.UpdatedAt,

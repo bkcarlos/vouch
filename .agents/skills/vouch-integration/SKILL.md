@@ -1,15 +1,16 @@
 ---
 name: vouch-integration
 description: >-
-  Guide for integrating external web applications, APIs, SPAs, and third-party tools
-  (Grafana, GitLab, OpenWebUI, ArgoCD, oauth2-proxy, custom apps) with Vouch
-  (Unified Authentication & Authorization Center) using standard OpenID Connect 1.0
-  (OIDC): Discovery, JWKS (RS256), Authorization Code + PKCE / client_secret,
-  ID Token & UserInfo claims (roles, groups, app_code, app_role), app registration,
+  Guide for integrating external web applications, APIs, SPAs, external MCP Resource Servers,
+  and third-party tools (Grafana, GitLab, OpenWebUI, ArgoCD, oauth2-proxy, custom apps, MCP servers)
+  with Vouch (Unified Authentication & Authorization Center) using standard OpenID Connect 1.0 (OIDC)
+  and OAuth 2.1 (RFC 9728 Protected Resource Metadata, RFC 7591 DCR, RFC 8707 Resource Indicators,
+  RFC 9068 at+jwt JWT Access Tokens): Discovery, JWKS (RS256), Authorization Code + PKCE / client_secret,
+  ID Token / Access Token / UserInfo claims (roles, groups, app_code, app_role), app registration,
   access control, RP-Initiated Logout, and troubleshooting.
-  Use this skill whenever the user wants to connect, onboard, or protect an application
-  with Vouch, configure OIDC SSO for Vouch, read Vouch user identity/roles from ID Token
-  or UserInfo, handle logout/refresh flows, or troubleshoot Vouch OIDC integration.
+  Use this skill whenever the user wants to connect, onboard, or protect an application or external MCP
+  server with Vouch, configure OIDC SSO or MCP OAuth 2.1 for Vouch, read Vouch user identity/roles from
+  ID Token, at+jwt Access Token, or UserInfo, handle logout/refresh flows, or troubleshoot Vouch integration.
 ---
 
 # Vouch 应用接入指南（OpenID Connect 1.0）
@@ -29,10 +30,12 @@ Vouch 是标准的 **OpenID Connect 1.0 Provider (IdP)**，通过通用 OIDC 协
 
 | 能力 | 端点 | 说明 |
 | --- | --- | --- |
-| Discovery 元数据 | `GET /.well-known/openid-configuration` | 绝大多数 OIDC 客户端只需填此地址或 Issuer URL（显式声明不支持 `request`/`request_uri`/`claims` 参数，支持 RFC 9207 `iss`） |
+| Discovery 元数据 | `GET /.well-known/openid-configuration` / `/.well-known/oauth-authorization-server` | 绝大多数 OIDC / MCP 客户端只需填此地址或 Issuer URL（显式声明不支持 `request`/`request_uri`/`claims` 参数，支持 RFC 9207 `iss`） |
 | 公钥集（JWKS） | `GET /.well-known/jwks.json` | `RS256` 公钥集（支持多把活跃密钥平滑轮换），用于验证 `id_token`（`typ: JWT`）与 `access_token`（`typ: at+jwt`） |
-| 授权端点 | `GET/POST /oauth/authorize` | 支持 `code`、`state`、`nonce`、PKCE `S256`、`prompt`（`none`/`login`/`consent`/`select_account`）、`max_age`、`id_token_hint`、`login_hint`；回调携带 RFC 9207 `iss` 参数 |
-| 令牌端点 | `POST /oauth/token` | 支持 `authorization_code` 与 `refresh_token`（单次轮换、支持 `scope` 收窄与重用检测）；机密客户端支持 `client_secret_basic` / `client_secret_post`（不可混用），公开客户端为 `none`（PKCE） |
+| 受保护资源元数据 | `GET /oauth/resource-metadata/{app_code}` | RFC 9728 元数据模板（外部 MCP 服务可自行托管或直接反代此端点） |
+| 动态客户端注册 | `POST /oauth/register` | RFC 7591 DCR（公开 PKCE 客户端 `none`，供 Antigravity / Claude Code / Cursor 等 MCP 客户端自动注册） |
+| 授权端点 | `GET/POST /oauth/authorize` | 支持 `code`、`state`、`nonce`、`resource`（RFC 8707）、PKCE `S256`、`prompt`（`none`/`login`/`consent`/`select_account`）、`max_age`、`id_token_hint`、`login_hint`；回调携带 RFC 9207 `iss` 参数 |
+| 令牌端点 | `POST /oauth/token` | 支持 `authorization_code` 与 `refresh_token`（单次轮换、支持 `scope` 收窄、RFC 8707 `resource` 校验与重用检测）；机密客户端支持 `client_secret_basic` / `client_secret_post`（不可混用），公开客户端为 `none`（PKCE） |
 | 用户信息端点 | `GET/POST /oauth/userinfo` | 携带包含 `openid` scope 的 `Authorization: Bearer <access_token>` 获取实时 Claims（缺少 `openid` 返回 `403 insufficient_scope`） |
 | 令牌吊销 | `POST /oauth/revoke` | RFC 7009，需客户端认证（公开客户端需 `client_id`）；吊销 Refresh Token 会连带吊销同一授权下的全部 Access Token |
 | 单点登出 | `GET/POST /oauth/logout` | RP-Initiated Logout 1.0，支持 `id_token_hint`、`client_id`、`post_logout_redirect_uri`、`state` |
@@ -48,6 +51,7 @@ Vouch 是标准的 **OpenID Connect 1.0 Provider (IdP)**，通过通用 OIDC 协
    - 开源/第三方软件（Grafana、GitLab、OpenWebUI、ArgoCD、Gitea 等）
    - 自研服务端 Web 应用（Go / Node.js / Python / Java，推荐机密客户端 `client_secret_basic`）
    - 纯前端 SPA 或桌面/原生应用（推荐公开客户端 `none` + 强制 PKCE `S256`）
+   - 外部独立 MCP 资源服务器（RFC 9728 + RFC 7591 DCR + RFC 8707 `resource` + RFC 9068 `at+jwt`，如 `https://agent.example.com/mcp`）
    - 无内置登录功能的内部工具（通过 `oauth2-proxy` 代理对接 OIDC）
 3. **应用标识与回调地址**：
    - 应用 `code`（`[a-zA-Z0-9._-]{2,64}`，默认同时作为 OIDC `client_id`）与名称
@@ -117,6 +121,18 @@ Vouch 是标准的 **OpenID Connect 1.0 Provider (IdP)**，通过通用 OIDC 协
 - **强烈建议携带 `id_token_hint`**：带有效 `id_token_hint` 时 Vouch 直接登出并回跳；仅带 `client_id`（或都不带）时，Vouch 会先展示「确认退出」页面（防 Logout CSRF）。`client_id` 与 `id_token_hint` 同时出现时必须一致。
 - 若无需退出整个 Vouch 会话，仅需撤销客户端令牌，可在后端调用 `POST <VOUCH_PUBLIC_URL>/oauth/revoke`（携带 `token` 与客户端凭证；公开客户端携带 `client_id`）。吊销 `refresh_token` 时会连带吊销同一授权下签发的全部 `access_token`。
 - 支持 `GET` 与 `POST` 两种方式访问 `/oauth/logout`（跨站 POST 会自动 303 归一化为顶层 GET，确保 `SameSite=Lax` 会话 Cookie 生效）。
+
+#### 3.3 外部独立 MCP 资源服务器接入（RFC 9728 + 7591 + 8707 + 9068）
+
+对于外部独立 MCP 服务（如 `https://agent.example.com/mcp`），无需配置静态 `client_id` / `client_secret`：
+1. **在 Vouch 注册资源应用**：通过后台「应用配置」或 `create_app` / `update_app` 设置 `resource_uri`（如 `https://agent.example.com/mcp`）、可选 `resource_scopes`（留空默认 `openid profile email roles groups offline_access`）、`resource_skip_consent: true`（无感授权）与 `access_mode: "restricted"`，并通过 `grant_app_access` 或角色分配权限。
+2. **外部 MCP 服务返回 RFC 9728 发现信息**：
+   - 未认证请求返回 `401` + `WWW-Authenticate: Bearer resource_metadata="https://agent.example.com/.well-known/oauth-protected-resource"`；
+   - `GET /.well-known/oauth-protected-resource`（及可选 `/.well-known/oauth-protected-resource/mcp`）返回 `resource`、`authorization_servers: ["<VOUCH_PUBLIC_URL>"]`、`bearer_methods_supported: ["header"]`、`scopes_supported`（也可直接反代至 `<VOUCH_PUBLIC_URL>/oauth/resource-metadata/<app_code>`）。
+3. **外部 MCP 服务校验 RFC 9068 `at+jwt` Access Token**：
+   - 通过 `<VOUCH_PUBLIC_URL>/.well-known/jwks.json` 验证 `RS256` 签名；
+   - 强制校验 Header `typ == "at+jwt"`、`iss == <VOUCH_PUBLIC_URL>`、`aud == <resource_uri>`、`exp` 未过期；
+   - 直接读取 Token 中的 `sub`、`preferred_username`、`name`、`roles`、`groups`、`app_code`、`app_role`、`scope` 执行细粒度 RBAC 鉴权与审计。
 
 ---
 

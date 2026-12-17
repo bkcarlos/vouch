@@ -8,7 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"vouch/internal/model"
+	"vouch/internal/repository"
 	"vouch/internal/service"
 )
 
@@ -31,12 +34,39 @@ func (h *Handler) OAuthCORSPreflight(methods string) http.HandlerFunc {
 func (h *Handler) OAuthProtectedResourceMetadata(w http.ResponseWriter, _ *http.Request) {
 	setPublicCORS(w, "GET, OPTIONS")
 	w.Header().Set("Cache-Control", "public, max-age=300")
+	if h.svc != nil {
+		writeJSON(w, http.StatusOK, h.svc.GetBuiltinMCPProtectedResourceMetadata())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"resource":                 h.cfg.PublicURL + "/mcp",
 		"authorization_servers":    []string{h.cfg.PublicURL},
 		"bearer_methods_supported": []string{"header"},
 		"scopes_supported":         []string{"auditor", "operator", "admin"},
+		"resource_name":            "Vouch MCP",
 	})
+}
+
+// OAuthAppProtectedResourceMetadata serves RFC 9728 Protected Resource Metadata for a registered external MCP / API App
+// (`GET /oauth/resource-metadata/{code}`). External resource servers or reverse proxies can proxy their
+// `/.well-known/oauth-protected-resource` endpoint directly to this URL.
+func (h *Handler) OAuthAppProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
+	setPublicCORS(w, "GET, OPTIONS")
+	if h.svc == nil {
+		writeError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "OAuth service not initialized")
+		return
+	}
+	meta, err := h.svc.GetProtectedResourceMetadataByAppCode(r.Context(), chi.URLParam(r, "code"))
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "protected resource not found")
+			return
+		}
+		h.handleServiceErr(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	writeJSON(w, http.StatusOK, meta)
 }
 
 // OAuthAuthorizationServerMetadata implements OpenID Connect Discovery 1.0 & RFC 8414
@@ -159,23 +189,41 @@ func (h *Handler) OAuthAuthorize(spaFallback http.Handler) http.HandlerFunc {
 			return true
 		}
 
-		client, err := h.svc.ValidateOAuthAuthorizeParams(r.Context(), params)
+		// Validate multiple RFC 8707 `resource` query parameters if present.
+		if len(q["resource"]) > 1 {
+			normRes, resErr := service.NormalizeSingleResourceParam(q["resource"])
+			if resErr != nil {
+				if _, cErr := h.svc.ValidateOAuthClientAndRedirect(r.Context(), params.ClientID, params.RedirectURI); cErr != nil {
+					renderSPA()
+					return
+				}
+				code := service.OAuthErrorCode(resErr)
+				if !redirectErr(code, oauthErrDescription(code, resErr)) {
+					renderSPA()
+				}
+				return
+			}
+			params.Resource = normRes
+		}
+
+		resolved, err := h.svc.ValidateOAuthAuthorizeParams(r.Context(), params)
 		if err != nil {
 			// If client_id or redirect_uri itself is invalid, NEVER redirect to untrusted redirect_uri.
-			if client == nil {
+			if resolved == nil || resolved.Client == nil {
 				renderSPA()
 				return
 			}
 			code := service.OAuthErrorCode(err)
 			desc := oauthErrDescription(code, err)
 			if code == "server_error" {
-				h.logger.Error("oauth authorize validation failed", "client_id", client.ClientID, "err", err)
+				h.logger.Error("oauth authorize validation failed", "client_id", resolved.Client.ClientID, "err", err)
 			}
 			if !redirectErr(code, desc) {
 				renderSPA()
 			}
 			return
 		}
+		client := resolved.Client
 
 		promptParts := strings.Fields(params.Prompt)
 		promptNone := containsString(promptParts, "none")
@@ -281,7 +329,58 @@ func (h *Handler) OAuthAuthorize(spaFallback http.Handler) http.HandlerFunc {
 			return
 		}
 
-		// MCP OAuth 2.1 client always requires explicit role consent UI.
+		// External MCP / OAuth 2.1 Resource Server (RFC 8707) via DCR client.
+		if resolved.ResourceApp != nil {
+			_, allowed, accessErr := h.svc.ResolveUserAppAccess(r.Context(), &swu.User, resolved.ResourceApp)
+			if accessErr != nil {
+				h.logger.Error("resource server app access check failed", "client_id", client.ClientID, "resource", resolved.CanonicalResource, "err", accessErr)
+				if !redirectErr("server_error", "internal server error") {
+					renderSPA()
+				}
+				return
+			}
+			if !allowed {
+				if promptNone {
+					if redirectErr("access_denied", "User does not have access to this resource server") {
+						return
+					}
+				}
+				renderSPA()
+				return
+			}
+
+			if resolved.ResourceApp.ResourceSkipConsent && !promptConsent {
+				redirectURL, appErr := h.svc.ApproveOAuthAuthorization(
+					r.Context(), &swu.User, params, "", swu.Session.CreatedAt, h.clientIP(r), r.UserAgent(),
+				)
+				if appErr != nil {
+					code := service.OAuthErrorCode(appErr)
+					if errors.Is(appErr, service.ErrNoAppPermission) {
+						code = "access_denied"
+					}
+					desc := oauthErrDescription(code, appErr)
+					if code == "server_error" {
+						h.logger.Error("oauth resource authorize approval failed", "client_id", client.ClientID, "resource", resolved.CanonicalResource, "err", appErr)
+					}
+					if !redirectErr(code, desc) {
+						renderSPA()
+					}
+					return
+				}
+				http.Redirect(w, r, redirectURL, http.StatusFound)
+				return
+			}
+
+			if promptNone {
+				if redirectErr("consent_required", "User consent is required") {
+					return
+				}
+			}
+			renderSPA()
+			return
+		}
+
+		// Built-in vouch-mcp OAuth 2.1 client always requires explicit role consent UI.
 		if promptNone {
 			if redirectErr("consent_required", "User consent is required") {
 				return
@@ -341,6 +440,7 @@ func containsString(list []string, target string) bool {
 
 // OAuthRegister implements RFC 7591 Dynamic Client Registration (`POST /oauth/register`) for MCP clients.
 func (h *Handler) OAuthRegister(w http.ResponseWriter, r *http.Request) {
+	setPublicCORS(w, "POST, OPTIONS")
 	w.Header().Set("Cache-Control", "no-store")
 	var req struct {
 		ClientName              string   `json:"client_name"`
@@ -522,7 +622,7 @@ func (h *Handler) OAuthToken(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 
-	var grantType, clientID, clientSecret, code, redirectURI, codeVerifier, refreshToken, scope string
+	var grantType, clientID, clientSecret, code, redirectURI, codeVerifier, refreshToken, scope, resource string
 
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.Contains(ct, "application/json") {
@@ -535,6 +635,7 @@ func (h *Handler) OAuthToken(w http.ResponseWriter, r *http.Request) {
 			CodeVerifier string `json:"code_verifier"`
 			RefreshToken string `json:"refresh_token"`
 			Scope        string `json:"scope"`
+			Resource     string `json:"resource"`
 		}
 		defer r.Body.Close()
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
@@ -549,6 +650,7 @@ func (h *Handler) OAuthToken(w http.ResponseWriter, r *http.Request) {
 		codeVerifier = body.CodeVerifier
 		refreshToken = body.RefreshToken
 		scope = body.Scope
+		resource = body.Resource
 	} else {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		if err := r.ParseForm(); err != nil {
@@ -563,6 +665,17 @@ func (h *Handler) OAuthToken(w http.ResponseWriter, r *http.Request) {
 		codeVerifier = r.PostFormValue("code_verifier")
 		refreshToken = r.PostFormValue("refresh_token")
 		scope = r.PostFormValue("scope")
+		if len(r.PostForm["resource"]) > 1 {
+			normRes, resErr := service.NormalizeSingleResourceParam(r.PostForm["resource"])
+			if resErr != nil {
+				errCode := service.OAuthErrorCode(resErr)
+				writeOAuthErr(w, http.StatusBadRequest, errCode, oauthErrDescription(errCode, resErr))
+				return
+			}
+			resource = normRes
+		} else {
+			resource = r.PostFormValue("resource")
+		}
 	}
 
 	creds, credErr := extractClientCredentials(r, clientID, clientSecret)
@@ -577,9 +690,9 @@ func (h *Handler) OAuthToken(w http.ResponseWriter, r *http.Request) {
 	)
 	switch grantType {
 	case "authorization_code":
-		res, err = h.svc.ExchangeOAuthAuthorizationCode(r.Context(), creds, code, redirectURI, codeVerifier, h.clientIP(r), r.UserAgent())
+		res, err = h.svc.ExchangeOAuthAuthorizationCode(r.Context(), creds, code, redirectURI, codeVerifier, resource, h.clientIP(r), r.UserAgent())
 	case "refresh_token":
-		res, err = h.svc.RefreshOAuthToken(r.Context(), creds, refreshToken, scope, h.clientIP(r), r.UserAgent())
+		res, err = h.svc.RefreshOAuthToken(r.Context(), creds, refreshToken, scope, resource, h.clientIP(r), r.UserAgent())
 	case "":
 		writeOAuthErr(w, http.StatusBadRequest, "invalid_request", "missing grant_type")
 		return

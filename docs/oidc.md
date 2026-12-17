@@ -10,10 +10,12 @@ Vouch 是标准 **OpenID Connect 1.0 Provider (IdP)**，可直接为任意支持
 
 | 端点 | URL | 说明 |
 | --- | --- | --- |
-| Discovery | `GET /.well-known/openid-configuration` | OpenID Connect Discovery 1.0 元数据 |
+| Discovery | `GET /.well-known/openid-configuration` / `/.well-known/oauth-authorization-server` | OpenID Connect Discovery 1.0 / RFC 8414 元数据 |
 | JWKS | `GET /.well-known/jwks.json` | RS256 公钥集（RFC 7517） |
-| Authorization | `GET/POST /oauth/authorize` | 授权码流程入口，支持 `nonce`、`state`、`prompt`（`none`/`login`/`consent`/`select_account`）、`max_age`、`id_token_hint`、`login_hint`、PKCE `S256`；授权响应携带 RFC 9207 `iss` 参数 |
-| Token | `POST /oauth/token` | `authorization_code` 与 `refresh_token`（单次轮换、支持 `scope` 收窄），支持 `client_secret_basic` / `client_secret_post` / `none`（PKCE） |
+| Protected Resource | `GET /.well-known/oauth-protected-resource` / `GET /oauth/resource-metadata/{code}` | RFC 9728 元数据（内置 `vouch-mcp` 与已注册外部 MCP 资源服务器模板） |
+| Dynamic Registration | `POST /oauth/register` | RFC 7591 动态客户端注册（公开 PKCE 客户端，供 MCP 客户端使用） |
+| Authorization | `GET/POST /oauth/authorize` | 授权码流程入口，支持 `nonce`、`state`、`resource`（RFC 8707）、`prompt`（`none`/`login`/`consent`/`select_account`）、`max_age`、`id_token_hint`、`login_hint`、PKCE `S256`；授权响应携带 RFC 9207 `iss` 参数 |
+| Token | `POST /oauth/token` | `authorization_code` 与 `refresh_token`（单次轮换、支持 `scope` 收窄与 RFC 8707 `resource` 校验），支持 `client_secret_basic` / `client_secret_post` / `none`（PKCE） |
 | UserInfo | `GET/POST /oauth/userinfo` | Bearer Access Token（需含 `openid` scope）获取标准用户声明 |
 | Revocation | `POST /oauth/revoke` | RFC 7009 令牌吊销（需客户端认证；吊销 Refresh Token 会连带吊销同一授权下的 Access Token） |
 | End Session | `GET/POST /oauth/logout` | RP-Initiated Logout 1.0（`id_token_hint`、`client_id`、`post_logout_redirect_uri`、`state`） |
@@ -23,7 +25,7 @@ Vouch 是标准 **OpenID Connect 1.0 Provider (IdP)**，可直接为任意支持
 - **PKCE**：仅支持 `S256`，提供 `code_challenge` 时必须显式传 `code_challenge_method=S256`；授权请求未带 `code_challenge` 时，令牌请求携带 `code_verifier` 会被拒绝（防 PKCE 降级）。
 - **客户端认证**：机密客户端支持 `client_secret_basic` 与 `client_secret_post`，但同一请求中不允许同时使用两种方式（RFC 6749 §2.3）。
 - **授权码 / Refresh Token 重放防护**：授权码被重复兑换、或已轮换的 Refresh Token 被再次使用时，Vouch 会吊销该授权下签发的全部令牌（RFC 6749 §4.1.2、RFC 9700 §4.14）。并发刷新同一 Refresh Token 也会触发该保护，客户端需串行刷新。
-- **Access Token 格式**：RS256 JWT，头部 `typ: at+jwt`（RFC 9068），不可被当作 ID Token 使用。
+- **Access Token 格式**：RS256 JWT，头部 `typ: at+jwt`（RFC 9068），不可被当作 ID Token 使用。当请求携带 RFC 8707 `resource` 时，`aud` 严格绑定为目标规范 Resource URI（未注册或跨应用 `resource` 返回 `invalid_target`），并包含 `app_code`、`app_role`、`roles`、`groups` 与用户身份声明供外部资源服务器无状态验签鉴权。
 - **不支持的参数**：`request` / `request_uri` / `registration` 会按 OIDC Core 返回 `request_not_supported` / `request_uri_not_supported` / `registration_not_supported`；Discovery 中显式声明 `request_parameter_supported=false`、`request_uri_parameter_supported=false`、`claims_parameter_supported=false`。
 - **登出确认**：携带有效 `id_token_hint`（且属于当前登录用户）时直接登出；否则展示登出确认页，防止第三方页面通过 GET 链接强制登出（Logout CSRF）。`client_id` 与 `id_token_hint` 同时出现时必须一致。仅当提供 `id_token_hint` 或 `client_id`，且 `post_logout_redirect_uri` 与注册值完全匹配时才会回跳。
 - **Issuer**：`VOUCH_PUBLIC_URL` 必须为 `https`（`localhost` / 回环地址除外），内网 HTTP 部署需显式设置 `VOUCH_ALLOW_INSECURE_PUBLIC_URL=true`。

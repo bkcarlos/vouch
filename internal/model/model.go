@@ -22,8 +22,9 @@ const (
 
 	SystemRoleSuperAdmin = "super_admin"
 
-	OAuthClientTypeMCP  = "mcp"
-	OAuthClientTypeOIDC = "oidc"
+	OAuthClientTypeMCP         = "mcp"
+	OAuthClientTypeOIDC        = "oidc"
+	OAuthConsentModeMCPRes     = "mcp_resource"
 
 	OAuthAuthMethodNone              = "none"
 	OAuthAuthMethodClientSecretBasic = "client_secret_basic"
@@ -114,21 +115,24 @@ type AppOIDCConfig struct {
 }
 
 type App struct {
-	ID               uuid.UUID      `json:"id"`
-	Code             string         `json:"code"`
-	Name             string         `json:"name"`
-	Description      string         `json:"description"`
-	AccessMode       string         `json:"access_mode"`
-	DefaultRole      string         `json:"default_role"`
-	HomeURL          string         `json:"home_url"`
-	IconURL          string         `json:"icon_url"`
-	ShowInPortal     bool           `json:"show_in_portal"`
-	Enabled          bool           `json:"enabled"`
-	SortOrder        int            `json:"sort_order"`
-	OIDC             *AppOIDCConfig `json:"oidc,omitempty"`
-	OIDCClientSecret string         `json:"oidc_client_secret,omitempty"`
-	CreatedAt        time.Time      `json:"created_at"`
-	UpdatedAt        time.Time      `json:"updated_at"`
+	ID                  uuid.UUID      `json:"id"`
+	Code                string         `json:"code"`
+	Name                string         `json:"name"`
+	Description         string         `json:"description"`
+	AccessMode          string         `json:"access_mode"`
+	DefaultRole         string         `json:"default_role"`
+	HomeURL             string         `json:"home_url"`
+	IconURL             string         `json:"icon_url"`
+	ShowInPortal        bool           `json:"show_in_portal"`
+	Enabled             bool           `json:"enabled"`
+	SortOrder           int            `json:"sort_order"`
+	ResourceURI         string         `json:"resource_uri"`
+	ResourceScopes      []string       `json:"resource_scopes"`
+	ResourceSkipConsent bool           `json:"resource_skip_consent"`
+	OIDC                *AppOIDCConfig `json:"oidc,omitempty"`
+	OIDCClientSecret    string         `json:"oidc_client_secret,omitempty"`
+	CreatedAt           time.Time      `json:"created_at"`
+	UpdatedAt           time.Time      `json:"updated_at"`
 }
 
 type Grant struct {
@@ -327,6 +331,7 @@ type OAuthRefreshToken struct {
 	MaxRole   string     `json:"max_role"`
 	Scope     string     `json:"scope"`
 	AuthTime  time.Time  `json:"auth_time"`
+	Resource  string     `json:"resource"`
 	ExpiresAt time.Time  `json:"expires_at"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`
@@ -349,6 +354,7 @@ type OIDCAccessToken struct {
 	UserID    uuid.UUID  `json:"user_id"`
 	GrantID   *uuid.UUID `json:"grant_id,omitempty"`
 	Scope     string     `json:"scope"`
+	Resource  string     `json:"resource"`
 	ExpiresAt time.Time  `json:"expires_at"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`

@@ -636,9 +636,9 @@ func (s *Server) registerTools() {
 			requiredRole: model.MCPRoleAdmin,
 			def: toolDef{
 				Name:        "create_app",
-				Description: "[角色: admin] 注册一个新的应用到 Vouch（支持完整 OIDC 配置，启用 OIDC 且为机密客户端时响应中的 oidc_client_secret 仅返回这一次）。",
+				Description: "[角色: admin] 注册一个新的应用到 Vouch（支持完整 OIDC 配置与外部 MCP/OAuth 2.1 资源服务器 RFC 8707/9728/9068 配置；启用机密 OIDC 客户端时响应中的 oidc_client_secret 仅返回这一次）。",
 				InputSchema: objSchema(map[string]any{
-					"code":                       map[string]any{"type": "string", "description": "应用唯一标识（默认同时作为 OIDC client_id），如 grafana"},
+					"code":                       map[string]any{"type": "string", "description": "应用唯一标识（默认同时作为 OIDC client_id），如 grafana / agent"},
 					"name":                       map[string]any{"type": "string", "description": "应用展示名称"},
 					"access_mode":                map[string]any{"type": "string", "enum": []string{"restricted", "authenticated", "public"}, "description": "访问模式，默认 restricted"},
 					"default_role":               map[string]any{"type": "string", "description": "默认应用角色（注入 app_role），默认 user"},
@@ -648,6 +648,9 @@ func (s *Server) registerTools() {
 					"show_in_portal":             map[string]any{"type": "boolean", "description": "是否在应用门户展示，默认 true"},
 					"enabled":                    map[string]any{"type": "boolean", "description": "是否启用，默认 true"},
 					"sort_order":                 map[string]any{"type": "integer", "description": "门户排序权重，默认 100"},
+					"resource_uri":               map[string]any{"type": "string", "description": "外部 MCP / OAuth 2.1 资源服务器规范 URI（RFC 8707 / RFC 9728），如 https://agent.yourdomain.com/mcp；设置后允许 DCR 客户端换取 aud 绑定的 RS256 at+jwt 令牌"},
+					"resource_scopes":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "外部资源服务器允许的 Scopes（留空默认支持 openid/profile/email/roles/groups/offline_access）"},
+					"resource_skip_consent":      map[string]any{"type": "boolean", "description": "外部 MCP 资源服务器是否跳过授权确认页（默认 true，实现无感 OAuth 登录）"},
 					"oidc_enabled":               map[string]any{"type": "boolean", "description": "是否启用 OIDC（省略时，若提供 redirect_uris 则自动启用）"},
 					"client_id":                  map[string]any{"type": "string", "description": "自定义 OIDC Client ID（留空默认复用应用 code）"},
 					"redirect_uris":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "OIDC 回调地址列表；提供后自动启用 OIDC 登录"},
@@ -675,6 +678,9 @@ func (s *Server) registerTools() {
 					ShowInPortal            *bool    `json:"show_in_portal"`
 					Enabled                 *bool    `json:"enabled"`
 					SortOrder               *int     `json:"sort_order"`
+					ResourceURI             string   `json:"resource_uri"`
+					ResourceScopes          []string `json:"resource_scopes"`
+					ResourceSkipConsent     *bool    `json:"resource_skip_consent"`
 					OIDCEnabled             *bool    `json:"oidc_enabled"`
 					ClientID                string   `json:"client_id"`
 					RedirectURIs            []string `json:"redirect_uris"`
@@ -703,6 +709,10 @@ func (s *Server) registerTools() {
 				if in.SortOrder != nil {
 					sortOrder = *in.SortOrder
 				}
+				resSkipConsent := true
+				if in.ResourceSkipConsent != nil {
+					resSkipConsent = *in.ResourceSkipConsent
+				}
 				enableOIDC := len(in.RedirectURIs) > 0
 				if in.OIDCEnabled != nil {
 					enableOIDC = *in.OIDCEnabled
@@ -729,17 +739,20 @@ func (s *Server) registerTools() {
 					}
 				}
 				return s.svc.AdminCreateApp(ctx, authCtx.User, service.AppInput{
-					Code:         in.Code,
-					Name:         in.Name,
-					Description:  in.Description,
-					AccessMode:   in.AccessMode,
-					DefaultRole:  in.DefaultRole,
-					HomeURL:      in.HomeURL,
-					IconURL:      in.IconURL,
-					ShowInPortal: showPortal,
-					Enabled:      enabled,
-					SortOrder:    sortOrder,
-					OIDC:         oidcIn,
+					Code:                in.Code,
+					Name:                in.Name,
+					Description:         in.Description,
+					AccessMode:          in.AccessMode,
+					DefaultRole:         in.DefaultRole,
+					HomeURL:             in.HomeURL,
+					IconURL:             in.IconURL,
+					ShowInPortal:        showPortal,
+					Enabled:             enabled,
+					SortOrder:           sortOrder,
+					ResourceURI:         in.ResourceURI,
+					ResourceScopes:      in.ResourceScopes,
+					ResourceSkipConsent: resSkipConsent,
+					OIDC:                oidcIn,
 				}, ip, auditUA(authCtx))
 			},
 		},
@@ -747,7 +760,7 @@ func (s *Server) registerTools() {
 			requiredRole: model.MCPRoleAdmin,
 			def: toolDef{
 				Name:        "update_app",
-				Description: "[角色: admin] 修改应用的访问策略、启停状态、门户信息或完整 OIDC 配置（支持启用/关闭 OIDC、修改回调地址、认证方式、Scopes、Grant Types、PKCE 与 Token TTL）。",
+				Description: "[角色: admin] 修改应用的访问策略、启停状态、门户信息、外部 MCP 资源服务器配置（resource_uri/resource_scopes/resource_skip_consent）或完整 OIDC 配置。",
 				InputSchema: objSchema(map[string]any{
 					"app_code":                   map[string]any{"type": "string", "description": "目标应用 code 或 UUID"},
 					"name":                       map[string]any{"type": "string"},
@@ -759,6 +772,9 @@ func (s *Server) registerTools() {
 					"show_in_portal":             map[string]any{"type": "boolean"},
 					"enabled":                    map[string]any{"type": "boolean"},
 					"sort_order":                 map[string]any{"type": "integer"},
+					"resource_uri":               map[string]any{"type": "string", "description": "外部 MCP / OAuth 2.1 资源服务器规范 URI（传空字符串可关闭外部资源服务器支持）"},
+					"resource_scopes":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "外部资源服务器允许的 Scopes"},
+					"resource_skip_consent":      map[string]any{"type": "boolean", "description": "外部 MCP 资源服务器是否跳过授权确认页"},
 					"oidc_enabled":               map[string]any{"type": "boolean", "description": "显式设为 false 可关闭并移除该应用的 OIDC 客户端配置；设为 true 可开启 OIDC"},
 					"client_id":                  map[string]any{"type": "string", "description": "仅在首次为应用开启 OIDC 时生效（留空复用 code）；已有 OIDC 配置的 client_id 保持锁定"},
 					"redirect_uris":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -786,6 +802,9 @@ func (s *Server) registerTools() {
 					ShowInPortal            *bool     `json:"show_in_portal"`
 					Enabled                 *bool     `json:"enabled"`
 					SortOrder               *int      `json:"sort_order"`
+					ResourceURI             *string   `json:"resource_uri"`
+					ResourceScopes          *[]string `json:"resource_scopes"`
+					ResourceSkipConsent     *bool     `json:"resource_skip_consent"`
 					OIDCEnabled             *bool     `json:"oidc_enabled"`
 					ClientID                *string   `json:"client_id"`
 					RedirectURIs            *[]string `json:"redirect_uris"`
@@ -807,16 +826,19 @@ func (s *Server) registerTools() {
 					return nil, err
 				}
 				upd := service.AppInput{
-					Code:         existing.Code,
-					Name:         existing.Name,
-					Description:  existing.Description,
-					AccessMode:   existing.AccessMode,
-					DefaultRole:  existing.DefaultRole,
-					HomeURL:      existing.HomeURL,
-					IconURL:      existing.IconURL,
-					ShowInPortal: existing.ShowInPortal,
-					Enabled:      existing.Enabled,
-					SortOrder:    existing.SortOrder,
+					Code:                existing.Code,
+					Name:                existing.Name,
+					Description:         existing.Description,
+					AccessMode:          existing.AccessMode,
+					DefaultRole:         existing.DefaultRole,
+					HomeURL:             existing.HomeURL,
+					IconURL:             existing.IconURL,
+					ShowInPortal:        existing.ShowInPortal,
+					Enabled:             existing.Enabled,
+					SortOrder:           existing.SortOrder,
+					ResourceURI:         existing.ResourceURI,
+					ResourceScopes:      existing.ResourceScopes,
+					ResourceSkipConsent: existing.ResourceSkipConsent,
 				}
 				if in.Name != nil {
 					upd.Name = *in.Name
@@ -844,6 +866,15 @@ func (s *Server) registerTools() {
 				}
 				if in.SortOrder != nil {
 					upd.SortOrder = *in.SortOrder
+				}
+				if in.ResourceURI != nil {
+					upd.ResourceURI = *in.ResourceURI
+				}
+				if in.ResourceScopes != nil {
+					upd.ResourceScopes = *in.ResourceScopes
+				}
+				if in.ResourceSkipConsent != nil {
+					upd.ResourceSkipConsent = *in.ResourceSkipConsent
 				}
 				hasOIDCField := in.OIDCEnabled != nil ||
 					in.ClientID != nil ||

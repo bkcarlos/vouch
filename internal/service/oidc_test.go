@@ -181,7 +181,9 @@ func TestServiceOIDCKeysFromConfigPEM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOIDCProviderInfo failed: %v", err)
 	}
-	if info.Issuer != "https://auth.example.com" || info.JWKSURI != "https://auth.example.com/.well-known/jwks.json" {
+	if info.Issuer != "https://auth.example.com" ||
+		info.JWKSURI != "https://auth.example.com/.well-known/jwks.json" ||
+		info.RegistrationEndpoint != "https://auth.example.com/oauth/register" {
 		t.Fatalf("unexpected provider info: %+v", info)
 	}
 }

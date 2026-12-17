@@ -42,9 +42,13 @@ func NewRouter(h *handler.Handler, webFS fs.FS, logger *slog.Logger, mcpHandler 
 	}
 
 	// OIDC 1.0 & OAuth 2.1 Discovery & Protocol Endpoints
-	// (OpenID Connect Core/Discovery/RP-Initiated Logout + RFC 9728 / 8414 / 7591 / 7517 / 7009 / 6749)
+	// (OpenID Connect Core/Discovery/RP-Initiated Logout + RFC 9728 / 8414 / 7591 / 8707 / 9068 / 7517 / 7009 / 6749)
 	r.Get("/.well-known/oauth-protected-resource", h.OAuthProtectedResourceMetadata)
 	r.Get("/.well-known/oauth-protected-resource/mcp", h.OAuthProtectedResourceMetadata)
+	r.Options("/.well-known/oauth-protected-resource", h.OAuthCORSPreflight("GET, OPTIONS"))
+	r.Options("/.well-known/oauth-protected-resource/mcp", h.OAuthCORSPreflight("GET, OPTIONS"))
+	r.Get("/oauth/resource-metadata/{code}", h.OAuthAppProtectedResourceMetadata)
+	r.Options("/oauth/resource-metadata/{code}", h.OAuthCORSPreflight("GET, OPTIONS"))
 	r.Get("/.well-known/oauth-authorization-server", h.OAuthAuthorizationServerMetadata)
 	r.Get("/.well-known/openid-configuration", h.OAuthAuthorizationServerMetadata)
 	r.Get("/.well-known/jwks.json", h.OIDCJWKS)
@@ -55,6 +59,7 @@ func NewRouter(h *handler.Handler, webFS fs.FS, logger *slog.Logger, mcpHandler 
 	r.Get("/oauth/authorize", h.OAuthAuthorize(spaFallback))
 	r.Post("/oauth/authorize", h.OAuthAuthorize(spaFallback))
 	r.Post("/oauth/register", h.OAuthRegister)
+	r.Options("/oauth/register", h.OAuthCORSPreflight("POST, OPTIONS"))
 	r.Post("/oauth/token", h.OAuthToken)
 	r.Options("/oauth/token", h.OAuthCORSPreflight("POST, OPTIONS"))
 	r.Get("/oauth/userinfo", h.OIDCUserInfo)
